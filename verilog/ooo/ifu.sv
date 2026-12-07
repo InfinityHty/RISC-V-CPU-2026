@@ -47,14 +47,30 @@ module ifu
   logic [FETCH_WIDTH-1:0] request_lanes;
   logic [31:0] request_next_pc;
   logic request_stop;
+  localparam int LINE_SHIFT = ICACHE_OFF_W + 2;
+  logic [1:0] line_valid;
+  logic [31:LINE_SHIFT] line_tag [2];
+  logic [ICACHE_LINE_WORDS*32-1:0] line_data [2];
+  wire bank = fetch_pc[LINE_SHIFT];
+  wire [31:LINE_SHIFT] pc_line = fetch_pc[31:LINE_SHIFT];
+  wire local_hit = line_valid[bank] && line_tag[bank] == pc_line;
+  wire next_hit = line_valid[!bank] && line_tag[!bank] == pc_line + 1'b1;
+  wire can_cross = local_hit && next_hit;
+  logic [FETCH_WIDTH-1:0][31:0] local_data;
+  for (genvar i = 0; i < FETCH_WIDTH; i++) begin
+    wire [ICACHE_OFF_W:0] off = {1'b0, fetch_pc[2 +: ICACHE_OFF_W]} + (ICACHE_OFF_W+1)'(i);
+    assign local_data[i] = line_data[bank ^ off[ICACHE_OFF_W]][off[ICACHE_OFF_W-1:0]*32 +: 32];
+  end
 
   always_comb begin
     request_lanes = '0;
     request_stop = 1'b0;
-    request_next_pc = {fetch_pc[31:2+ICACHE_OFF_W], {(ICACHE_OFF_W+2){1'b0}}}
-                    + (ICACHE_LINE_WORDS * 4);
+    request_next_pc = (can_cross || ICACHE_LINE_WORDS - fetch_pc[2 +: ICACHE_OFF_W] > FETCH_WIDTH)
+                    ? fetch_pc + FETCH_WIDTH * 4
+                    : {fetch_pc[31:2+ICACHE_OFF_W], {(ICACHE_OFF_W+2){1'b0}}}
+                      + (ICACHE_LINE_WORDS * 4);
     for (int i = 0; i < FETCH_WIDTH; i++) begin
-      if (!request_stop && i < ICACHE_LINE_WORDS - fetch_pc[2 +: ICACHE_OFF_W]) begin
+      if (!request_stop && (can_cross || i < ICACHE_LINE_WORDS - fetch_pc[2 +: ICACHE_OFF_W])) begin
         request_lanes[i] = 1'b1;
         if (pred_taken[i]) begin
           request_stop = 1'b1;
@@ -71,7 +87,8 @@ module ifu
               && (fifo_used + FETCH_WIDTH <= FIFO_DEPTH + pop_count)
               && (fetch_pc < 32'h1000_0000);
 
-  assign mem_req_valid = can_req;
+  wire local_fire = can_req && local_hit && reqq_count == 0;
+  assign mem_req_valid = can_req && !local_hit;
   assign mem_req_addr = fetch_pc;
   wire req_fire = mem_req_valid && mem_req_ready;
   wire resp_push = mem_resp_valid && (reqq_count != 0) && !flush.valid;
@@ -80,7 +97,7 @@ module ifu
   always_comb begin
     push_count = '0;
     for (int i = 0; i < FETCH_WIDTH; i++)
-      push_count = push_count + reqq_valid[reqq_rptr][i];
+      push_count = push_count + (local_fire ? request_lanes[i] : reqq_valid[reqq_rptr][i]);
   end
 
   always_comb begin
@@ -102,6 +119,7 @@ module ifu
       wptr <= '0;
       count <= '0;
       fetch_pc <= '0;
+      line_valid <= '0;
     end else if (flush.valid) begin
       reqq_rptr <= '0;
       reqq_wptr <= '0;
@@ -111,6 +129,23 @@ module ifu
       count <= '0;
       fetch_pc <= flush.redirect_pc;
     end else begin
+      if (resp_push) begin
+        line_valid[reqq_pc[reqq_rptr][LINE_SHIFT]] <= 1'b1;
+        line_tag[reqq_pc[reqq_rptr][LINE_SHIFT]] <= reqq_pc[reqq_rptr][31:LINE_SHIFT];
+        line_data[reqq_pc[reqq_rptr][LINE_SHIFT]] <= mem_resp_data;
+      end
+      if (local_fire) begin
+        for (int i = 0; i < FETCH_WIDTH; i++) begin
+          if (request_lanes[i]) begin
+            fifo_pc[wptr + FIFO_PTR_W'(i)] <= fetch_pc + i * 4;
+            fifo_data[wptr + FIFO_PTR_W'(i)] <= local_data[i];
+            fifo_pred_taken[wptr + FIFO_PTR_W'(i)] <= pred_taken[i];
+            fifo_pred_target[wptr + FIFO_PTR_W'(i)] <= pred_target[i];
+          end
+        end
+        wptr <= wptr + FIFO_PTR_W'(push_count);
+        fetch_pc <= request_next_pc;
+      end
       if (req_fire) begin
         reqq_pc[reqq_wptr] <= fetch_pc;
         reqq_off[reqq_wptr] <= fetch_pc[2 +: ICACHE_OFF_W];
@@ -139,7 +174,7 @@ module ifu
         rptr <= rptr + FIFO_PTR_W'(pop_count);
 
       reqq_count <= reqq_count + (req_fire ? 1 : 0) - (resp_push ? 1 : 0);
-      count <= count + (resp_push ? push_count : 0) - pop_count;
+      count <= count + ((resp_push || local_fire) ? push_count : 0) - pop_count;
     end
   end
 

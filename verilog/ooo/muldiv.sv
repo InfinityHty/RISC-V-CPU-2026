@@ -12,13 +12,14 @@ module muldiv
   input  logic result_ready
 );
 
+  localparam int DIGITS = DIV_BITS_PER_CYCLE / 2;
   localparam int DIV_STEPS = 32 / DIV_BITS_PER_CYCLE;
   typedef enum logic {ST_IDLE, ST_DIV} state_t;
   state_t state;
 
   cpu_pkg::issue_t op_reg;
   logic [31:0] dividend, divisor;
-  logic [32:0] remainder;
+  logic [31:0] remainder;
   logic [5:0] div_count;
   logic div_neg_quotient, div_neg_remainder;
 
@@ -54,28 +55,43 @@ module muldiv
   wire cache_hit = cache_valid && cache_signed == issue_div_signed
                 && cache_lhs == issue_pkt.rs1_val && cache_rhs == issue_pkt.rs2_val;
 
-  logic [31:0] div_work_quotient;
-  logic [32:0] div_work_remainder;
-  always_comb begin
-    logic [32:0] shifted;
-    logic subtract;
-    div_work_quotient = dividend;
-    div_work_remainder = remainder;
-    for (int i = 0; i < DIV_BITS_PER_CYCLE; i++) begin
-      shifted = {div_work_remainder[31:0], div_work_quotient[31]};
-      subtract = shifted >= {1'b0, divisor};
-      div_work_remainder = subtract ? shifted - {1'b0, divisor} : shifted;
-      div_work_quotient = {div_work_quotient[30:0], subtract};
-    end
+  wire [31:0] lhs_magnitude = issue_div_signed && issue_pkt.rs1_val[31]
+                            ? -issue_pkt.rs1_val : issue_pkt.rs1_val;
+  wire [31:0] rhs_magnitude = issue_div_signed && issue_pkt.rs2_val[31]
+                            ? -issue_pkt.rs2_val : issue_pkt.rs2_val;
+  // If the high part is smaller than the divisor, it is already the
+  // partial remainder. Only the low DIV_BITS_PER_CYCLE bits need processing.
+  wire skip_upper = (lhs_magnitude >> DIV_BITS_PER_CYCLE) < rhs_magnitude;
+  wire running = state == ST_DIV;
+  wire [31:0] shift_input = running ? dividend :
+                            skip_upper ? lhs_magnitude << (32-DIV_BITS_PER_CYCLE) : lhs_magnitude;
+  wire [31:0] digit_divisor = running ? divisor : rhs_magnitude;
+  wire [33:0] one_d = {2'b0, digit_divisor};
+  wire [33:0] two_d = one_d << 1;
+  wire [33:0] three_d = one_d + two_d;
+  // Each radix-four digit selects the largest multiple of the divisor
+  // that fits. One pass is sufficient for short quotients.
+  wire [31:0] rem_stage [DIGITS+1];
+  wire [DIV_BITS_PER_CYCLE-1:0] digit_result;
+  assign rem_stage[0] = running ? remainder :
+                        skip_upper ? lhs_magnitude >> DIV_BITS_PER_CYCLE : 32'b0;
+  for (genvar j = 0; j < DIGITS; j++) begin : g_digit
+    wire [33:0] trial = {rem_stage[j], shift_input[31-j*2 -: 2]};
+    wire [34:0] diff1 = {1'b0,trial} - {1'b0,one_d};
+    wire [34:0] diff2 = {1'b0,trial} - {1'b0,two_d};
+    wire [34:0] diff3 = {1'b0,trial} - {1'b0,three_d};
+    wire [1:0] digit = !diff3[34] ? 2'd3 :
+                       !diff2[34] ? 2'd2 : !diff1[34] ? 2'd1 : 2'd0;
+    assign digit_result[DIV_BITS_PER_CYCLE-1-j*2 -: 2] = digit;
+    assign rem_stage[j+1] = digit == 3 ? diff3[31:0] : digit == 2 ? diff2[31:0] :
+                            digit == 1 ? diff1[31:0] : trial[31:0];
   end
-
-  wire div_last = div_count == DIV_STEPS-1;
-  wire [31:0] div_signed_quotient = div_neg_quotient
-                                  ? ~div_work_quotient + 1'b1 : div_work_quotient;
-  wire [31:0] div_signed_remainder = div_neg_remainder
-                                   ? ~div_work_remainder[31:0] + 1'b1
-                                   : div_work_remainder[31:0];
-
+  wire [31:0] div_work_quotient = (shift_input << DIV_BITS_PER_CYCLE) | 32'(digit_result);
+  wire [31:0] div_work_remainder = rem_stage[DIGITS];
+  wire q_neg = running ? div_neg_quotient : issue_div_signed && (issue_pkt.rs1_val[31] ^ issue_pkt.rs2_val[31]);
+  wire r_neg = running ? div_neg_remainder : issue_div_signed && issue_pkt.rs1_val[31];
+  wire [31:0] div_signed_quotient = q_neg ? -div_work_quotient : div_work_quotient;
+  wire [31:0] div_signed_remainder = r_neg ? -div_work_remainder : div_work_remainder;
   function automatic cpu_pkg::cdb_t make_result(
     input cpu_pkg::issue_t pkt,
     input logic [31:0] value
@@ -131,14 +147,22 @@ module muldiv
                 result_pkt <= make_result(issue_pkt, cache_quotient);
               else
                 result_pkt <= make_result(issue_pkt, cache_remainder);
+            end else if (skip_upper) begin
+              result_pkt <= make_result(issue_pkt,
+                  (issue_pkt.d.op == cpu_pkg::OP_DIV || issue_pkt.d.op == cpu_pkg::OP_DIVU)
+                    ? div_signed_quotient : div_signed_remainder);
+              cache_valid <= 1'b1;
+              cache_signed <= issue_div_signed;
+              cache_lhs <= issue_pkt.rs1_val;
+              cache_rhs <= issue_pkt.rs2_val;
+              cache_quotient <= div_signed_quotient;
+              cache_remainder <= div_signed_remainder;
             end else begin
               op_reg <= issue_pkt;
-              dividend <= issue_div_signed && issue_pkt.rs1_val[31]
-                        ? ~issue_pkt.rs1_val + 1'b1 : issue_pkt.rs1_val;
-              divisor <= issue_div_signed && issue_pkt.rs2_val[31]
-                       ? ~issue_pkt.rs2_val + 1'b1 : issue_pkt.rs2_val;
-              remainder <= '0;
-              div_count <= '0;
+              dividend <= div_work_quotient;
+              divisor <= rhs_magnitude;
+              remainder <= div_work_remainder;
+              div_count <= 6'(DIV_STEPS-1);
               div_neg_quotient <= issue_div_signed
                                 && (issue_pkt.rs1_val[31] ^ issue_pkt.rs2_val[31]);
               div_neg_remainder <= issue_div_signed && issue_pkt.rs1_val[31];
@@ -153,8 +177,8 @@ module muldiv
           end else begin
             dividend <= div_work_quotient;
             remainder <= div_work_remainder;
-            div_count <= div_count + 1'b1;
-            if (div_last) begin
+            div_count <= div_count - 1'b1;
+            if (div_count == 1) begin
               if (op_reg.d.op == cpu_pkg::OP_DIV || op_reg.d.op == cpu_pkg::OP_DIVU)
                 result_pkt <= make_result(op_reg, div_signed_quotient);
               else

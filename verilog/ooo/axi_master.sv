@@ -1,5 +1,5 @@
-// axi_master.sv — AXI4-Lite 主接口封装 [B]
-// 单在途事务。读请求记录来源并路由 R 响应；写通道分别跟踪 AW/W 握手。
+// AXI4-Lite master. Read responses are ordered and routed by a source FIFO.
+// AW, W and B progress independently so a slow response does not stop requests.
 module axi_master (
   input  logic        clk,
   input  logic        rst,
@@ -17,6 +17,7 @@ module axi_master (
   input  logic [3:0]  dm_req_wstrb,
   input  logic        dm_req_write,
   output logic        dm_resp_valid,
+  output logic        dm_resp_write,
   output logic [31:0] dm_resp_data,
 
   output logic [31:0] araddr,
@@ -37,103 +38,100 @@ module axi_master (
   input  logic        bvalid,
   output logic        bready
 );
+  localparam int DEPTH = 16;
+  localparam int PTR_W = $clog2(DEPTH);
+  localparam int CNT_W = $clog2(DEPTH+1);
 
-  typedef enum logic [2:0] {
-    ST_IDLE,
-    ST_READ_AR,
-    ST_READ_WAIT,
-    ST_WRITE,
-    ST_WRITE_WAIT
-  } state_t;
-  state_t state;
+  logic read_source_dm [DEPTH];
+  logic [PTR_W-1:0] read_head, read_tail;
+  logic [CNT_W-1:0] read_count;
+  logic last_read_dm;
+  wire dm_read_req = dm_req_valid && !dm_req_write;
+  wire choose_dm = dm_read_req && (!if_req_valid || !last_read_dm);
+  // Capture the selected address and owner together. The D-cache can offer a
+  // write on its shared request port as soon as its read has been accepted.
+  logic ar_pending, ar_source_dm;
+  assign arvalid = ar_pending && read_count < CNT_W'(DEPTH);
+  wire read_fire = arvalid && arready;
+  wire ar_slot_ready = !ar_pending || read_fire;
+  wire read_accept = ar_slot_ready && (if_req_valid || dm_read_req);
+  assign if_req_ready = ar_slot_ready && !choose_dm;
+  assign rready = read_count != 0;
+  wire read_resp = rvalid && rready;
+  wire dm_read_resp = read_resp && read_source_dm[read_head];
+  assign if_resp_valid = read_resp && !read_source_dm[read_head];
+  assign if_resp_data = rdata;
 
-  logic [31:0] saved_addr;
-  logic [31:0] saved_wdata;
-  logic [3:0]  saved_wstrb;
-  logic        read_is_if;
-  logic        aw_sent;
-  logic        w_sent;
-
-  assign dm_req_ready = (state == ST_IDLE);
-  assign if_req_ready = (state == ST_IDLE) && !dm_req_valid;
-
-  assign araddr  = saved_addr;
-  assign arvalid = (state == ST_READ_AR);
-  assign rready  = 1'b1;
-
-  assign awaddr  = saved_addr;
-  assign awvalid = (state == ST_WRITE) && !aw_sent;
-  assign wdata   = saved_wdata;
-  assign wstrb   = saved_wstrb;
-  assign wvalid  = (state == ST_WRITE) && !w_sent;
-  assign bready  = 1'b1;
-
-  assign if_resp_valid = (state == ST_READ_WAIT) && rvalid && read_is_if;
-  assign if_resp_data  = rdata;
-  assign dm_resp_valid = ((state == ST_READ_WAIT) && rvalid && !read_is_if) ||
-                         ((state == ST_WRITE_WAIT) && bvalid);
-  assign dm_resp_data  = (state == ST_READ_WAIT) ? rdata : 32'd0;
-
+  logic [31:0] write_addr [DEPTH];
+  logic [31:0] write_data [DEPTH];
+  logic [3:0] write_strb [DEPTH];
+  logic [PTR_W-1:0] write_head, write_tail, aw_head, w_head;
+  logic [CNT_W-1:0] write_count, aw_pending, w_pending;
+  assign dm_req_ready = dm_req_write ? (write_count < DEPTH)
+                                    : (ar_slot_ready && choose_dm);
+  wire write_accept = dm_req_valid && dm_req_write && dm_req_ready;
+  assign awvalid = aw_pending != 0;
+  assign awaddr = write_addr[aw_head];
+  assign wvalid = w_pending != 0;
+  assign wdata = write_data[w_head];
+  assign wstrb = write_strb[w_head];
   wire aw_fire = awvalid && awready;
-  wire w_fire  = wvalid && wready;
-  wire write_sent = (aw_sent || aw_fire) && (w_sent || w_fire);
+  wire w_fire = wvalid && wready;
+  // The D-cache uses one response port; hold B for a cycle if its R arrives.
+  assign bready = write_count != 0 && !dm_read_resp;
+  wire b_fire = bvalid && bready;
+  assign dm_resp_valid = dm_read_resp || b_fire;
+  assign dm_resp_write = b_fire;
+  assign dm_resp_data = dm_read_resp ? rdata : 32'd0;
 
   always_ff @(posedge clk) begin
     if (rst) begin
-      state       <= ST_IDLE;
-      saved_addr  <= '0;
-      saved_wdata <= '0;
-      saved_wstrb <= '0;
-      read_is_if  <= 1'b0;
-      aw_sent     <= 1'b0;
-      w_sent      <= 1'b0;
+      read_head <= '0;
+      read_tail <= '0;
+      read_count <= '0;
+      last_read_dm <= 1'b0;
+      ar_pending <= 1'b0;
+      write_head <= '0;
+      write_tail <= '0;
+      aw_head <= '0;
+      w_head <= '0;
+      write_count <= '0;
+      aw_pending <= '0;
+      w_pending <= '0;
     end else begin
-      case (state)
-        ST_IDLE: begin
-          if (dm_req_valid && dm_req_ready) begin
-            saved_addr  <= {dm_req_addr[31:2], 2'b00};
-            saved_wdata <= dm_req_wdata;
-            saved_wstrb <= dm_req_wstrb;
-            read_is_if  <= 1'b0;
-            aw_sent     <= 1'b0;
-            w_sent      <= 1'b0;
-            state       <= dm_req_write ? ST_WRITE : ST_READ_AR;
-          end else if (if_req_valid && if_req_ready) begin
-            saved_addr  <= {if_req_addr[31:2], 2'b00};
-            read_is_if  <= 1'b1;
-            state       <= ST_READ_AR;
-          end
-        end
+      if (ar_slot_ready)
+        ar_pending <= read_accept;
+      if (read_accept) begin
+        araddr <= choose_dm ? {dm_req_addr[31:2], 2'b00}
+                            : {if_req_addr[31:2], 2'b00};
+        ar_source_dm <= choose_dm;
+        last_read_dm <= choose_dm;
+      end
+      if (read_fire) begin
+        read_source_dm[read_tail] <= ar_source_dm;
+        read_tail <= read_tail + 1'b1;
+      end
+      if (read_resp)
+        read_head <= read_head + 1'b1;
+      read_count <= read_count + CNT_W'(read_fire) - CNT_W'(read_resp);
 
-        ST_READ_AR: begin
-          if (arvalid && arready)
-            state <= ST_READ_WAIT;
-        end
-
-        ST_READ_WAIT: begin
-          if (rvalid)
-            state <= ST_IDLE;
-        end
-
-        ST_WRITE: begin
-          if (aw_fire)
-            aw_sent <= 1'b1;
-          if (w_fire)
-            w_sent <= 1'b1;
-          if (write_sent)
-            state <= ST_WRITE_WAIT;
-        end
-
-        ST_WRITE_WAIT: begin
-          if (bvalid)
-            state <= ST_IDLE;
-        end
-
-        default: state <= ST_IDLE;
-      endcase
+      if (write_accept) begin
+        write_addr[write_tail] <= {dm_req_addr[31:2], 2'b00};
+        write_data[write_tail] <= dm_req_wdata;
+        write_strb[write_tail] <= dm_req_wstrb;
+        write_tail <= write_tail + 1'b1;
+      end
+      if (aw_fire)
+        aw_head <= aw_head + 1'b1;
+      if (w_fire)
+        w_head <= w_head + 1'b1;
+      if (b_fire)
+        write_head <= write_head + 1'b1;
+      write_count <= write_count + CNT_W'(write_accept) - CNT_W'(b_fire);
+      aw_pending <= aw_pending + CNT_W'(write_accept) - CNT_W'(aw_fire);
+      w_pending <= w_pending + CNT_W'(write_accept) - CNT_W'(w_fire);
     end
   end
 
-  wire unused_ok = &{1'b0, rresp, bresp};
-
+  wire unused_ok = &{1'b0, rresp, bresp, write_head};
 endmodule

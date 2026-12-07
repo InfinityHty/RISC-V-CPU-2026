@@ -93,8 +93,7 @@ docker run --rm -it -v "$PWD":/work cpu2026 bash
 ├── testcases/                  # 官方测试用例（submodule）
 │   ├── correctness_*           # 功能正确性测试集
 │   └── perf_*                  # IPC 评测性能基准测试集
-├── scripts/                    # 构建脚本与仿真驱动（请勿修改）
-└── packaging/                  # AppImage 打包与构建脚本（如果你不需要，你可以删掉它）
+└── scripts/                    # 构建脚本与仿真驱动（请勿修改）
 ```
 
 ---

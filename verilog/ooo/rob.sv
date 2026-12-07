@@ -7,12 +7,13 @@ module rob
 
   input  logic [DISPATCH_WIDTH-1:0] rob_alloc_valid,
   output logic [WIDTH_CNT_W-1:0] rob_alloc_ready_count,
-  input  cpu_pkg::dispatch_t [DISPATCH_WIDTH-1:0] rob_alloc_pkt,
+  input  logic [DISPATCH_WIDTH-1:0][DISPATCH_BITS-1:0] rob_alloc_pkt,
   input  logic [DISPATCH_WIDTH-1:0][TAG_W-1:0] rob_alloc_old_tag,
   output logic [DISPATCH_WIDTH-1:0][ROB_IDX_W-1:0] rob_alloc_idx,
 
-  input  cpu_pkg::cdb_t [CDB_WIDTH-1:0] cdb,
-  output cpu_pkg::commit_t [COMMIT_WIDTH-1:0] commit,
+  input  logic [CDB_WIDTH-1:0][CDB_BITS-1:0] cdb,
+  output logic [COMMIT_WIDTH-1:0][COMMIT_BITS-1:0] commit,
+  output logic [ROB_IDX_W-1:0] rob_head_idx,
   output logic [COMMIT_WIDTH-1:0] commit_info_valid,
   output logic [COMMIT_WIDTH-1:0][TAG_W-1:0] commit_old_tag,
   output cpu_pkg::flush_t flush,
@@ -21,9 +22,48 @@ module rob
   output logic [CDB_WIDTH-1:0] branch_update_valid
 );
 
+  wire [COMMIT_WIDTH-1:0] commit_valid;
+  wire [COMMIT_WIDTH-1:0][ROB_IDX_W-1:0] commit_rob_idx;
+  for (genvar lane = 0; lane < COMMIT_WIDTH; lane++) begin : g_commit_fields
+    cpu_pkg::commit_t packet;
+    assign packet = commit[lane];
+    assign commit_valid[lane] = packet.valid;
+    assign commit_rob_idx[lane] = packet.rob_idx;
+  end
+
+
+  wire [CDB_WIDTH-1:0] cdb_valid;
+  wire [CDB_WIDTH-1:0] cdb_is_branch;
+  wire [CDB_WIDTH-1:0] cdb_mispredict;
+  wire [CDB_WIDTH-1:0][ROB_IDX_W-1:0] cdb_rob_idx;
+  wire [CDB_WIDTH-1:0][32-1:0] cdb_pc;
+  wire [CDB_WIDTH-1:0][32-1:0] cdb_correct_pc;
+  for (genvar lane = 0; lane < CDB_WIDTH; lane++) begin : g_cdb_fields
+    cpu_pkg::cdb_t packet;
+    assign packet = cdb[lane];
+    assign cdb_valid[lane] = packet.valid;
+    assign cdb_is_branch[lane] = packet.is_branch;
+    assign cdb_mispredict[lane] = packet.mispredict;
+    assign cdb_rob_idx[lane] = packet.rob_idx;
+    assign cdb_pc[lane] = packet.pc;
+    assign cdb_correct_pc[lane] = packet.correct_pc;
+  end
+
+
+  wire [DISPATCH_WIDTH-1:0][TAG_W-1:0] rob_alloc_pkt_rd_tag;
+  wire [DISPATCH_WIDTH-1:0] rob_alloc_pkt_is_store;
+  wire [DISPATCH_WIDTH-1:0][32-1:0] rob_alloc_pkt_pc;
+  for (genvar lane = 0; lane < DISPATCH_WIDTH; lane++) begin : g_rob_alloc_pkt_fields
+    cpu_pkg::dispatch_t packet;
+    assign packet = rob_alloc_pkt[lane];
+    assign rob_alloc_pkt_rd_tag[lane] = packet.rd_tag;
+    assign rob_alloc_pkt_is_store[lane] = packet.is_store;
+    assign rob_alloc_pkt_pc[lane] = packet.pc;
+  end
+
+
   logic valid [ROB_DEPTH];
   logic completed [ROB_DEPTH];
-  logic has_dest [ROB_DEPTH];
   logic [TAG_W-1:0] rd_tag [ROB_DEPTH];
   logic [TAG_W-1:0] old_tag [ROB_DEPTH];
   logic is_store [ROB_DEPTH];
@@ -31,6 +71,7 @@ module rob
   // rob_idx 已被复用时才回到 CDB，不能让它完成/冲刷新项。
   logic [31:0] pc [ROB_DEPTH];
   logic [ROB_IDX_W-1:0] head, tail;
+  assign rob_head_idx = head;
   logic [ROB_CNT_W-1:0] count;
 
   logic [WIDTH_CNT_W-1:0] alloc_count, commit_count;
@@ -51,35 +92,19 @@ module rob
   logic flush_found;
   logic [ROB_IDX_W-1:0] flush_idx;
   logic [ROB_IDX_W-1:0] flush_age;
-  logic [ROB_IDX_W-1:0] entry_age;
 
   always_comb begin
     flush_found = 1'b0;
     flush_idx = '0;
     flush_age = '1;
     for (int c = 0; c < CDB_WIDTH; c++) begin
-      if (cdb[c].valid && cdb[c].is_branch && cdb[c].mispredict
-          && valid[cdb[c].rob_idx] && !completed[cdb[c].rob_idx]
-          && cdb[c].pc == pc[cdb[c].rob_idx]) begin
-        if (!flush_found || (cdb[c].rob_idx - head) < flush_age) begin
+      if (cdb_valid[c] && cdb_is_branch[c] && cdb_mispredict[c]
+          && valid[cdb_rob_idx[c]] && !completed[cdb_rob_idx[c]]
+          && cdb_pc[c] == pc[cdb_rob_idx[c]]) begin
+        if (!flush_found || (cdb_rob_idx[c] - head) < flush_age) begin
           flush_found = 1'b1;
-          flush_idx = cdb[c].rob_idx;
-          flush_age = cdb[c].rob_idx - head;
-        end
-      end
-    end
-
-    squash_mask = '0;
-    free_mask = '0;
-    entry_age = '0;
-    if (flush_found) begin
-      for (int i = 0; i < ROB_DEPTH; i++) begin
-        entry_age = ROB_IDX_W'(i) - head;
-        if (valid[i] && {1'b0, entry_age} > {1'b0, flush_age}
-            && {1'b0, entry_age} < count) begin
-          squash_mask[i] = 1'b1;
-          if (has_dest[i] && rd_tag[i] != X0_TAG)
-            free_mask[rd_tag[i]] = 1'b1;
+          flush_idx = cdb_rob_idx[c];
+          flush_age = cdb_rob_idx[c] - head;
         end
       end
     end
@@ -91,8 +116,24 @@ module rob
     flush.squash_mask = squash_mask;
     flush.free_mask = free_mask;
     for (int c = 0; c < CDB_WIDTH; c++)
-      if (cdb[c].valid && cdb[c].rob_idx == flush_idx)
-        flush.redirect_pc = cdb[c].correct_pc;
+      if (cdb_valid[c] && cdb_rob_idx[c] == flush_idx)
+        flush.redirect_pc = cdb_correct_pc[c];
+  end
+
+  // Each mapped tag belongs to a single live ROB entry. Use parallel
+  // reductions for the recovery bitmap instead of a series of indexed writes.
+  for (genvar i = 0; i < ROB_DEPTH; i++) begin : g_squash
+    wire [ROB_IDX_W-1:0] age = ROB_IDX_W'(i) - head;
+    assign squash_mask[i] = flush_found && valid[i] && age > flush_age
+                         && {1'b0, age} < count;
+  end
+  assign free_mask[0] = 1'b0;
+  for (genvar t = 1; t < PRF_SIZE; t++) begin : g_release
+    wire [ROB_DEPTH-1:0] released;
+    for (genvar i = 0; i < ROB_DEPTH; i++) begin : g_entry
+      assign released[i] = squash_mask[i] && rd_tag[i] == TAG_W'(t);
+    end
+    assign free_mask[t] = |released;
   end
 
   always_comb begin
@@ -104,9 +145,7 @@ module rob
       commit_old_tag[i] = '0;
       if (!commit_stop && valid[head + ROB_IDX_W'(i)]
           && completed[head + ROB_IDX_W'(i)]) begin
-        commit[i].valid = 1'b1;
-        commit[i].rob_idx = head + ROB_IDX_W'(i);
-        commit[i].is_store = is_store[head + ROB_IDX_W'(i)];
+        commit[i] = {1'b1, head + ROB_IDX_W'(i), is_store[head + ROB_IDX_W'(i)]};
         commit_info_valid[i] = 1'b1;
         commit_old_tag[i] = old_tag[head + ROB_IDX_W'(i)];
         commit_count = commit_count + 1'b1;
@@ -118,15 +157,15 @@ module rob
 
   always_comb begin
     for (int c = 0; c < CDB_WIDTH; c++) begin
-      ckpt_release_valid[c] = cdb[c].valid && cdb[c].is_branch && !cdb[c].mispredict
-                           && valid[cdb[c].rob_idx] && !completed[cdb[c].rob_idx]
-                           && !squash_mask[cdb[c].rob_idx]
-                           && cdb[c].pc == pc[cdb[c].rob_idx];
-      ckpt_release_rob_idx[c] = cdb[c].rob_idx;
-      branch_update_valid[c] = cdb[c].valid && cdb[c].is_branch
-                            && valid[cdb[c].rob_idx] && !completed[cdb[c].rob_idx]
-                            && !squash_mask[cdb[c].rob_idx]
-                            && cdb[c].pc == pc[cdb[c].rob_idx];
+      ckpt_release_valid[c] = cdb_valid[c] && cdb_is_branch[c] && !cdb_mispredict[c]
+                           && valid[cdb_rob_idx[c]] && !completed[cdb_rob_idx[c]]
+                           && !squash_mask[cdb_rob_idx[c]]
+                           && cdb_pc[c] == pc[cdb_rob_idx[c]];
+      ckpt_release_rob_idx[c] = cdb_rob_idx[c];
+      branch_update_valid[c] = cdb_valid[c] && cdb_is_branch[c]
+                            && valid[cdb_rob_idx[c]] && !completed[cdb_rob_idx[c]]
+                            && !squash_mask[cdb_rob_idx[c]]
+                            && cdb_pc[c] == pc[cdb_rob_idx[c]];
     end
   end
 
@@ -138,7 +177,6 @@ module rob
       for (int i = 0; i < ROB_DEPTH; i++) begin
         valid[i] <= 1'b0;
         completed[i] <= 1'b0;
-        has_dest[i] <= 1'b0;
         rd_tag[i] <= '0;
         old_tag[i] <= '0;
         is_store[i] <= 1'b0;
@@ -149,22 +187,21 @@ module rob
         if (rob_alloc_valid[i]) begin
           valid[rob_alloc_idx[i]] <= 1'b1;
           completed[rob_alloc_idx[i]] <= 1'b0;
-          has_dest[rob_alloc_idx[i]] <= rob_alloc_pkt[i].has_dest;
-          rd_tag[rob_alloc_idx[i]] <= rob_alloc_pkt[i].rd_tag;
+          rd_tag[rob_alloc_idx[i]] <= rob_alloc_pkt_rd_tag[i];
           old_tag[rob_alloc_idx[i]] <= rob_alloc_old_tag[i];
-          is_store[rob_alloc_idx[i]] <= rob_alloc_pkt[i].is_store;
-          pc[rob_alloc_idx[i]] <= rob_alloc_pkt[i].pc;
+          is_store[rob_alloc_idx[i]] <= rob_alloc_pkt_is_store[i];
+          pc[rob_alloc_idx[i]] <= rob_alloc_pkt_pc[i];
         end
       end
 
       for (int c = 0; c < CDB_WIDTH; c++)
-        if (cdb[c].valid && valid[cdb[c].rob_idx] && !completed[cdb[c].rob_idx]
-            && !squash_mask[cdb[c].rob_idx] && cdb[c].pc == pc[cdb[c].rob_idx])
-          completed[cdb[c].rob_idx] <= 1'b1;
+        if (cdb_valid[c] && valid[cdb_rob_idx[c]] && !completed[cdb_rob_idx[c]]
+            && !squash_mask[cdb_rob_idx[c]] && cdb_pc[c] == pc[cdb_rob_idx[c]])
+          completed[cdb_rob_idx[c]] <= 1'b1;
 
       for (int i = 0; i < COMMIT_WIDTH; i++)
-        if (commit[i].valid)
-          valid[commit[i].rob_idx] <= 1'b0;
+        if (commit_valid[i])
+          valid[commit_rob_idx[i]] <= 1'b0;
 
       if (flush.valid) begin
         for (int i = 0; i < ROB_DEPTH; i++)

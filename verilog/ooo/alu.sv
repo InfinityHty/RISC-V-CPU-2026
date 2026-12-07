@@ -2,22 +2,26 @@
 // 单周期运算，结果寄存器支持 CDB 反压和背靠背接收。
 import cpu_pkg::*;
 
-module alu
+module alu #(parameter bit HAS_MUL = 0)
 (
-  input  logic   clk,
-  input  logic   rst,
-  input  cpu_pkg::flush_t flush,
+  input  logic   clk, // 时钟
+  input  logic   rst, // 复位
+  input  cpu_pkg::flush_t flush, // 分支预测错误时清空信号
 
-  input  logic   issue_valid,
+  // RS发来发射请求
+  // valid由发送方驱动，含义为我有有效数据要发给你
+  // ready由接收方驱动，含义是我准备好了，可以接收数据
+  input  logic   issue_valid, // 有指令要执行
   output logic   issue_ready,
-  input  cpu_pkg::issue_t issue_pkt,
+  input  cpu_pkg::issue_t issue_pkt, // 指令的全部内容
 
-  output cpu_pkg::cdb_t   result_pkt,
+  // 把结果发到CDB
+  output cpu_pkg::cdb_t   result_pkt, // 结果寄存器
   input  logic   result_ready
 );
 
   cpu_pkg::cdb_t computed;
-  logic actual_taken;
+  logic actual_taken; // 0/1 分支条件是否成立
   logic [31:0] actual_pc;
 
   always_comb begin
@@ -26,12 +30,14 @@ module alu
     actual_pc    = issue_pkt.d.pc + 32'd4;
 
     computed.valid   = 1'b1;
-    computed.tag     = issue_pkt.d.rd_tag;
-    computed.rob_idx = issue_pkt.d.rob_idx;
-    computed.pc      = issue_pkt.d.pc;
+    computed.tag     = issue_pkt.d.rd_tag; // 写给哪个物理寄存器
+    computed.rob_idx = issue_pkt.d.rob_idx; // 在ROB哪一项
+    computed.pc      = issue_pkt.d.pc; // 真实跳转pc
     computed.is_branch = issue_pkt.d.is_branch;
 
+    // 按照指令规则进行算术运算
     case (issue_pkt.d.op)
+      cpu_pkg::OP_MUL: computed.value = HAS_MUL ? issue_pkt.rs1_val * issue_pkt.rs2_val : 0;
       cpu_pkg::OP_LUI:   computed.value = issue_pkt.d.imm;
       cpu_pkg::OP_AUIPC: computed.value = issue_pkt.d.pc + issue_pkt.d.imm;
       cpu_pkg::OP_ADDI:  computed.value = issue_pkt.rs1_val + issue_pkt.d.imm;
@@ -56,6 +62,7 @@ module alu
       default:           computed.value = 32'd0;
     endcase
 
+    // 分支
     case (issue_pkt.d.op)
       cpu_pkg::OP_BEQ:  actual_taken = (issue_pkt.rs1_val == issue_pkt.rs2_val);
       cpu_pkg::OP_BNE:  actual_taken = (issue_pkt.rs1_val != issue_pkt.rs2_val);
@@ -67,22 +74,25 @@ module alu
       default: actual_taken = 1'b0;
     endcase
 
+    // 计算跳转目标
     if (issue_pkt.d.op == cpu_pkg::OP_JALR)
       actual_pc = (issue_pkt.rs1_val + issue_pkt.d.imm) & 32'hffff_fffe;
     else if (actual_taken)
       actual_pc = issue_pkt.d.pc + issue_pkt.d.imm;
 
+    // jal和jalr指令要把pc+4写进rd
     if (issue_pkt.d.op == cpu_pkg::OP_JAL || issue_pkt.d.op == cpu_pkg::OP_JALR)
       computed.value = issue_pkt.d.pc + 32'd4;
 
     computed.correct_pc = actual_pc;
+    // 预测是否正确
     computed.mispredict = issue_pkt.d.is_branch &&
                           (actual_taken ? (!issue_pkt.d.pred_taken ||
                                            issue_pkt.d.pred_target != actual_pc)
                                         : issue_pkt.d.pred_taken);
   end
 
-  assign issue_ready = !result_pkt.valid || result_ready;
+  assign issue_ready = !result_pkt.valid || result_ready; // 寄存器是空的或者这个周期的结果会发送到CDB上
   wire issue_fire = issue_valid && issue_ready;
 
   always_ff @(posedge clk) begin

@@ -4,12 +4,13 @@ module rs
 (
   input  logic clk,
   input  logic rst,
+  input  logic [ROB_IDX_W-1:0] rob_head_idx,
 
   input  logic [DISPATCH_WIDTH-1:0] disp_valid,
   output logic [WIDTH_CNT_W-1:0] disp_ready_count,
-  input  cpu_pkg::dispatch_t [DISPATCH_WIDTH-1:0] disp_pkt,
+  input  logic [DISPATCH_WIDTH-1:0][DISPATCH_BITS-1:0] disp_pkt,
 
-  input  cpu_pkg::cdb_t [CDB_WIDTH-1:0] cdb,
+  input  logic [CDB_WIDTH-1:0][CDB_BITS-1:0] cdb,
   input  cpu_pkg::flush_t flush,
 
   output logic [PRF_READ_PORTS-1:0][TAG_W-1:0] prf_raddr,
@@ -17,7 +18,7 @@ module rs
 
   output logic [ALU_COUNT-1:0] alu_issue_valid,
   input  logic [ALU_COUNT-1:0] alu_issue_ready,
-  output cpu_pkg::issue_t [ALU_COUNT-1:0] alu_issue_pkt,
+  output logic [ALU_COUNT-1:0][ISSUE_BITS-1:0] alu_issue_pkt,
   output logic mul_issue_valid,
   input  logic mul_issue_ready,
   output cpu_pkg::issue_t mul_issue_pkt,
@@ -26,55 +27,83 @@ module rs
   output cpu_pkg::issue_t lsu_issue_pkt
 );
 
+  wire [CDB_WIDTH-1:0] cdb_valid;
+  wire [CDB_WIDTH-1:0][TAG_W-1:0] cdb_tag;
+  for (genvar lane = 0; lane < CDB_WIDTH; lane++) begin : g_cdb_fields
+    cpu_pkg::cdb_t packet;
+    assign packet = cdb[lane];
+    assign cdb_valid[lane] = packet.valid;
+    assign cdb_tag[lane] = packet.tag;
+  end
+
+
+  wire [DISPATCH_WIDTH-1:0][TAG_W-1:0] disp_pkt_rs1_tag;
+  wire [DISPATCH_WIDTH-1:0][TAG_W-1:0] disp_pkt_rs2_tag;
+  wire [DISPATCH_WIDTH-1:0][ROB_IDX_W-1:0] disp_pkt_rob_idx;
+  cpu_pkg::opcode_e disp_pkt_op [DISPATCH_WIDTH];
+  wire [DISPATCH_WIDTH-1:0] disp_pkt_rs1_ready;
+  wire [DISPATCH_WIDTH-1:0] disp_pkt_rs2_ready;
+  for (genvar lane = 0; lane < DISPATCH_WIDTH; lane++) begin : g_disp_pkt_fields
+    cpu_pkg::dispatch_t packet;
+    assign packet = disp_pkt[lane];
+    assign disp_pkt_rs1_tag[lane] = packet.rs1_tag;
+    assign disp_pkt_rs2_tag[lane] = packet.rs2_tag;
+    assign disp_pkt_rob_idx[lane] = packet.rob_idx;
+    assign disp_pkt_op[lane] = packet.op;
+    assign disp_pkt_rs1_ready[lane] = packet.rs1_ready;
+    assign disp_pkt_rs2_ready[lane] = packet.rs2_ready;
+  end
+
+
   localparam int RS_IDX_W = $clog2(RS_DEPTH);
 
-  logic [$bits(cpu_pkg::dispatch_t)-1:0] entries [RS_DEPTH];
-  logic [TAG_W-1:0] rs1_tags [RS_DEPTH];
+  logic [$bits(disp_pkt)/DISPATCH_WIDTH-1:0] entries [RS_DEPTH];
+  logic [TAG_W-1:0] rs1_tags [RS_DEPTH]; // 每个RS条目中rs1 rs2对应的PRF tag
   logic [TAG_W-1:0] rs2_tags [RS_DEPTH];
-  logic [ROB_IDX_W-1:0] rob_indices [RS_DEPTH];
-  cpu_pkg::opcode_e ops [RS_DEPTH];
+  logic [ROB_IDX_W-1:0] rob_indices [RS_DEPTH]; // 每个条目对应的ROB编号
+  cpu_pkg::opcode_e ops [RS_DEPTH]; // 每个条目对应的op
   logic [RS_DEPTH-1:0] valid, src1_ready, src2_ready;
-  logic [RS_DEPTH-1:0][RS_DEPTH-1:0] older;
 
-  function automatic logic is_mem(input cpu_pkg::opcode_e op);
+  function automatic logic is_mem(input cpu_pkg::opcode_e op); // 是不是内存操作相关
     is_mem = op >= cpu_pkg::OP_LB && op <= cpu_pkg::OP_SW;
   endfunction
-  function automatic logic is_muldiv(input cpu_pkg::opcode_e op);
+  function automatic logic is_muldiv(input cpu_pkg::opcode_e op); // 是不是乘除法
     is_muldiv = op >= cpu_pkg::OP_MUL && op <= cpu_pkg::OP_REMU;
   endfunction
-  function automatic logic cdb_has_tag(input logic [TAG_W-1:0] tag);
+  function automatic logic cdb_has_tag(input logic [TAG_W-1:0] tag); // 广播有没有要旁路写回的
     begin
       cdb_has_tag = 1'b0;
       for (int c = 0; c < CDB_WIDTH; c++)
-        if (cdb[c].valid && cdb[c].tag == tag)
+        if (cdb_valid[c] && cdb_tag[c] == tag)
           cdb_has_tag = 1'b1;
     end
   endfunction
 
-  logic [DISPATCH_WIDTH-1:0][RS_IDX_W-1:0] alloc_idx;
-  logic [RS_DEPTH-1:0] alloc_used;
-  int free_count;
+  // One-hot selects keep the priority logic separate from packet muxes.
+  function automatic logic [RS_DEPTH-1:0] first_slot(input logic [RS_DEPTH-1:0] mask);
+    first_slot[0] = mask[0];
+    for (int i = 1; i < RS_DEPTH; i++)
+      first_slot[i] = mask[i] && !(|(mask & ((RS_DEPTH'(1) << i) - 1'b1)));
+  endfunction
 
+  logic [DISPATCH_WIDTH-1:0][RS_DEPTH-1:0] alloc_slot;
+  logic [DISPATCH_WIDTH-1:0][RS_IDX_W-1:0] alloc_idx;
   always_comb begin
-    alloc_used = valid;
-    free_count = 0;
     alloc_idx = '0;
-    for (int i = 0; i < RS_DEPTH; i++)
-      if (!valid[i])
-        free_count++;
-    disp_ready_count = flush.valid ? 0 :
-        (free_count >= DISPATCH_WIDTH ? DISPATCH_WIDTH : free_count);
+    for (int lane = 0; lane < DISPATCH_WIDTH; lane++)
+      for (int i = 0; i < RS_DEPTH; i++)
+        alloc_idx[lane] |= RS_IDX_W'(i) & {RS_IDX_W{alloc_slot[lane][i]}};
+  end
+  always_comb begin
+    logic [RS_DEPTH-1:0] free_slots;
+    free_slots = ~valid;
+    disp_ready_count = '0;
     for (int lane = 0; lane < DISPATCH_WIDTH; lane++) begin
-      logic found;
-      found = 1'b0;
-      for (int i = 0; i < RS_DEPTH; i++) begin
-        if (!found && !alloc_used[i]) begin
-          alloc_idx[lane] = RS_IDX_W'(i);
-          alloc_used[i] = 1'b1;
-          found = 1'b1;
-        end
-      end
+      alloc_slot[lane] = first_slot(free_slots);
+      free_slots = free_slots & ~alloc_slot[lane];
+      disp_ready_count = disp_ready_count + WIDTH_CNT_W'(|alloc_slot[lane]);
     end
+    if (flush.valid) disp_ready_count = '0;
   end
 
   logic [RS_DEPTH-1:0] ready_vec;
@@ -82,95 +111,109 @@ module rs
     for (int i = 0; i < RS_DEPTH; i++)
       ready_vec[i] = valid[i]
                   && (src1_ready[i] || cdb_has_tag(rs1_tags[i]))
-                  && (src2_ready[i] || cdb_has_tag(rs2_tags[i]));
+                  && (src2_ready[i] || cdb_has_tag(rs2_tags[i])
+                      || (ops[i] >= cpu_pkg::OP_SB && ops[i] <= cpu_pkg::OP_SW));
   end
 
-  logic [RS_DEPTH-1:0][$clog2(ALU_COUNT+1)-1:0] alu_rank;
   logic [RS_DEPTH-1:0] mul_candidate, lsu_candidate;
   logic [RS_DEPTH-1:0][ALU_COUNT-1:0] alu_selected;
+  logic [RS_IDX_W-1:0] alu_rr;
+  wire alu_any_fire = |(alu_issue_valid & alu_issue_ready);
 
-  always_comb begin
-    alu_selected = '0;
-    mul_candidate = '0;
-    lsu_candidate = '0;
-    for (int i = 0; i < RS_DEPTH; i++) begin
-      int rank;
-      logic mul_blocked, mem_blocked;
-      rank = 0;
-      mul_blocked = 1'b0;
-      mem_blocked = 1'b0;
-      for (int j = 0; j < RS_DEPTH; j++) begin
-        if (valid[j] && older[j][i] && ready_vec[j]
-            && !is_mem(ops[j]) && !is_muldiv(ops[j]))
-          rank++;
-        if (valid[j] && older[j][i] && ready_vec[j] && is_muldiv(ops[j]))
-          mul_blocked = 1'b1;
-        if (valid[j] && older[j][i] && is_mem(ops[j]))
-          mem_blocked = 1'b1;
-      end
-      alu_rank[i] = rank;
-      if (valid[i] && ready_vec[i] && !is_mem(ops[i]) && !is_muldiv(ops[i])
-          && rank < ALU_COUNT)
-        alu_selected[i][rank] = 1'b1;
-      mul_candidate[i] = valid[i] && ready_vec[i] && is_muldiv(ops[i]) && !mul_blocked;
-      lsu_candidate[i] = valid[i] && ready_vec[i] && is_mem(ops[i]) && !mem_blocked;
+  // A balanced tree finds the oldest eligible MUL/DIV and memory entries.
+  // Select memory before checking its operands to preserve the ordering of
+  // load/store addresses, including stores whose data has yet to arrive.
+  localparam int AGE_LEAVES = 1 << RS_IDX_W;
+  logic [ROB_IDX_W+1:0] mul_age [1:2*AGE_LEAVES-1];
+  logic [ROB_IDX_W:0] mem_age [1:2*AGE_LEAVES-1];
+  logic [RS_DEPTH-1:0] alu_available, alu_mul_available, rr_mask;
+  logic [ALU_COUNT-1:0][RS_DEPTH-1:0] alu_slot;
+  for (genvar i = 0; i < AGE_LEAVES; i++) begin : g_age_leaf
+    if (i < RS_DEPTH) begin : g_entry
+      wire [ROB_IDX_W-1:0] age = rob_indices[i] - rob_head_idx;
+      // Prefer a quotient over a remainder so a dependent multiply can
+      // start while REM reads the cached result of the same division.
+      wire quotient = ops[i] == cpu_pkg::OP_DIV || ops[i] == cpu_pkg::OP_DIVU;
+      assign mul_age[AGE_LEAVES+i] = ready_vec[i] && is_muldiv(ops[i]) && !alu_slot[0][i]
+                                   ? {1'b0, !quotient, age} : '1;
+      assign mem_age[AGE_LEAVES+i] = valid[i] && is_mem(ops[i])
+                                   ? {1'b0, age} : '1;
+      assign alu_available[i] = ready_vec[i] && !is_mem(ops[i]) && !is_muldiv(ops[i]);
+      assign alu_mul_available[i] = ready_vec[i] && ops[i] == cpu_pkg::OP_MUL;
+      assign rr_mask[i] = i >= int'(alu_rr);
+      assign mul_candidate[i] = !mul_age[1][ROB_IDX_W+1] && mul_age[AGE_LEAVES+i] == mul_age[1];
+      assign lsu_candidate[i] = !mem_age[1][ROB_IDX_W] && mem_age[AGE_LEAVES+i] == mem_age[1]
+                             && ready_vec[i];
+    end else begin : g_unused
+      assign mul_age[AGE_LEAVES+i] = '1;
+      assign mem_age[AGE_LEAVES+i] = '1;
     end
+  end
+  for (genvar i = 1; i < AGE_LEAVES; i++) begin : g_age_node
+    assign mul_age[i] = mul_age[2*i] < mul_age[2*i+1] ? mul_age[2*i] : mul_age[2*i+1];
+    assign mem_age[i] = mem_age[2*i] < mem_age[2*i+1] ? mem_age[2*i] : mem_age[2*i+1];
   end
 
   always_comb begin
-    alu_issue_valid = '0;
-    prf_raddr = '0;
+    logic [RS_DEPTH-1:0] candidates, after_rr;
+    candidates = alu_available;
+    alu_selected = '0;
     for (int lane = 0; lane < ALU_COUNT; lane++) begin
-      for (int i = 0; i < RS_DEPTH; i++) begin
-        if (alu_selected[i][lane]) begin
-          alu_issue_valid[lane] = !(flush.valid && flush.squash_mask[rob_indices[i]]);
-          prf_raddr[lane*2] = rs1_tags[i];
-          prf_raddr[lane*2+1] = rs2_tags[i];
-        end
-      end
+      logic [RS_DEPTH-1:0] lane_candidates;
+      // Lane zero also implements the low word of a multiply.
+      lane_candidates = lane == 0 ? candidates | alu_mul_available : candidates;
+      after_rr = lane_candidates & rr_mask;
+      alu_slot[lane] = first_slot((|after_rr) ? after_rr : lane_candidates);
+      candidates = candidates & ~alu_slot[lane];
+      for (int i = 0; i < RS_DEPTH; i++)
+        alu_selected[i][lane] = alu_slot[lane][i];
     end
+  end
 
+  logic [ALU_COUNT-1:0][DISPATCH_BITS-1:0] alu_dispatch;
+  cpu_pkg::dispatch_t lsu_dispatch;
+  logic [DISPATCH_BITS-1:0] mul_dispatch, lsu_dispatch_bits;
+  logic lsu_data_ready;
+  always_comb begin
+    prf_raddr = '0;
+    alu_issue_valid = '0;
+    alu_dispatch = '0;
     mul_issue_valid = 1'b0;
     lsu_issue_valid = 1'b0;
+    mul_dispatch = '0;
+    lsu_dispatch_bits = '0;
+    lsu_data_ready = 1'b0;
+
     for (int i = 0; i < RS_DEPTH; i++) begin
-      if (mul_candidate[i]) begin
-        mul_issue_valid = !(flush.valid && flush.squash_mask[rob_indices[i]]);
-        prf_raddr[ALU_COUNT*2] = rs1_tags[i];
-        prf_raddr[ALU_COUNT*2+1] = rs2_tags[i];
+      logic allowed;
+      allowed = !(flush.valid && flush.squash_mask[rob_indices[i]]);
+      for (int lane = 0; lane < ALU_COUNT; lane++) begin
+        alu_issue_valid[lane] |= alu_slot[lane][i] && allowed;
+        alu_dispatch[lane] |= entries[i] & {DISPATCH_BITS{alu_slot[lane][i]}};
+        prf_raddr[lane*2] |= rs1_tags[i] & {TAG_W{alu_slot[lane][i]}};
+        prf_raddr[lane*2+1] |= rs2_tags[i] & {TAG_W{alu_slot[lane][i]}};
       end
-      if (lsu_candidate[i]) begin
-        lsu_issue_valid = !(flush.valid && flush.squash_mask[rob_indices[i]]);
-        prf_raddr[ALU_COUNT*2+2] = rs1_tags[i];
-        prf_raddr[ALU_COUNT*2+3] = rs2_tags[i];
-      end
+
+      mul_issue_valid |= mul_candidate[i] && allowed;
+      mul_dispatch |= entries[i] & {DISPATCH_BITS{mul_candidate[i]}};
+      prf_raddr[ALU_COUNT*2] |= rs1_tags[i] & {TAG_W{mul_candidate[i]}};
+      prf_raddr[ALU_COUNT*2+1] |= rs2_tags[i] & {TAG_W{mul_candidate[i]}};
+
+      lsu_issue_valid |= lsu_candidate[i] && allowed;
+      lsu_dispatch_bits |= entries[i] & {DISPATCH_BITS{lsu_candidate[i]}};
+      prf_raddr[ALU_COUNT*2+2] |= rs1_tags[i] & {TAG_W{lsu_candidate[i]}};
+      prf_raddr[ALU_COUNT*2+3] |= rs2_tags[i] & {TAG_W{lsu_candidate[i]}};
+      lsu_data_ready |= lsu_candidate[i] && (src2_ready[i] || cdb_has_tag(rs2_tags[i]));
     end
   end
 
   always_comb begin
-    for (int lane = 0; lane < ALU_COUNT; lane++) begin
-      alu_issue_pkt[lane] = '0;
-      for (int i = 0; i < RS_DEPTH; i++) begin
-        if (alu_selected[i][lane]) begin
-          alu_issue_pkt[lane].d = entries[i];
-          alu_issue_pkt[lane].rs1_val = prf_rdata[lane*2];
-          alu_issue_pkt[lane].rs2_val = prf_rdata[lane*2+1];
-        end
-      end
-    end
-    mul_issue_pkt = '0;
-    lsu_issue_pkt = '0;
-    for (int i = 0; i < RS_DEPTH; i++) begin
-      if (mul_candidate[i]) begin
-        mul_issue_pkt.d = entries[i];
-        mul_issue_pkt.rs1_val = prf_rdata[ALU_COUNT*2];
-        mul_issue_pkt.rs2_val = prf_rdata[ALU_COUNT*2+1];
-      end
-      if (lsu_candidate[i]) begin
-        lsu_issue_pkt.d = entries[i];
-        lsu_issue_pkt.rs1_val = prf_rdata[ALU_COUNT*2+2];
-        lsu_issue_pkt.rs2_val = prf_rdata[ALU_COUNT*2+3];
-      end
-    end
+    for (int lane = 0; lane < ALU_COUNT; lane++)
+      alu_issue_pkt[lane] = {alu_dispatch[lane], prf_rdata[lane*2], prf_rdata[lane*2+1]};
+    mul_issue_pkt = {mul_dispatch, prf_rdata[ALU_COUNT*2], prf_rdata[ALU_COUNT*2+1]};
+    lsu_dispatch = lsu_dispatch_bits;
+    lsu_dispatch.rs2_ready = lsu_data_ready;
+    lsu_issue_pkt = {lsu_dispatch, prf_rdata[ALU_COUNT*2+2], prf_rdata[ALU_COUNT*2+3]};
   end
 
   logic [RS_DEPTH-1:0] remove_vec;
@@ -194,48 +237,36 @@ module rs
       valid <= '0;
       src1_ready <= '0;
       src2_ready <= '0;
-      older <= '0;
+      alu_rr <= '0;
     end else begin
+      if (alu_any_fire) alu_rr <= alu_rr + 1'b1;
       for (int i = 0; i < RS_DEPTH; i++) begin
         if (remove_vec[i]) begin
           valid[i] <= 1'b0;
         end else if (valid[i]) begin
           for (int c = 0; c < CDB_WIDTH; c++) begin
-            if (cdb[c].valid) begin
-              if (!src1_ready[i] && cdb[c].tag == rs1_tags[i])
+            if (cdb_valid[c]) begin
+              if (!src1_ready[i] && cdb_tag[c] == rs1_tags[i])
                 src1_ready[i] <= 1'b1;
-              if (!src2_ready[i] && cdb[c].tag == rs2_tags[i])
+              if (!src2_ready[i] && cdb_tag[c] == rs2_tags[i])
                 src2_ready[i] <= 1'b1;
             end
           end
         end
-        for (int j = 0; j < RS_DEPTH; j++)
-          if (remove_vec[i] || remove_vec[j])
-            older[i][j] <= 1'b0;
       end
 
       for (int lane = 0; lane < DISPATCH_WIDTH; lane++) begin
         if (disp_valid[lane]) begin
           valid[alloc_idx[lane]] <= 1'b1;
           entries[alloc_idx[lane]] <= disp_pkt[lane];
-          rs1_tags[alloc_idx[lane]] <= disp_pkt[lane].rs1_tag;
-          rs2_tags[alloc_idx[lane]] <= disp_pkt[lane].rs2_tag;
-          rob_indices[alloc_idx[lane]] <= disp_pkt[lane].rob_idx;
-          ops[alloc_idx[lane]] <= disp_pkt[lane].op;
-          src1_ready[alloc_idx[lane]] <= disp_pkt[lane].rs1_ready
-                                      || cdb_has_tag(disp_pkt[lane].rs1_tag);
-          src2_ready[alloc_idx[lane]] <= disp_pkt[lane].rs2_ready
-                                      || cdb_has_tag(disp_pkt[lane].rs2_tag);
-          for (int j = 0; j < RS_DEPTH; j++) begin
-            older[alloc_idx[lane]][j] <= 1'b0;
-            older[j][alloc_idx[lane]] <= valid[j] && !remove_vec[j];
-          end
-          for (int prior = 0; prior < DISPATCH_WIDTH; prior++) begin
-            if (prior < lane && disp_valid[prior]) begin
-              older[alloc_idx[prior]][alloc_idx[lane]] <= 1'b1;
-              older[alloc_idx[lane]][alloc_idx[prior]] <= 1'b0;
-            end
-          end
+          rs1_tags[alloc_idx[lane]] <= disp_pkt_rs1_tag[lane];
+          rs2_tags[alloc_idx[lane]] <= disp_pkt_rs2_tag[lane];
+          rob_indices[alloc_idx[lane]] <= disp_pkt_rob_idx[lane];
+          ops[alloc_idx[lane]] <= disp_pkt_op[lane];
+          src1_ready[alloc_idx[lane]] <= disp_pkt_rs1_ready[lane]
+                                      || cdb_has_tag(disp_pkt_rs1_tag[lane]);
+          src2_ready[alloc_idx[lane]] <= disp_pkt_rs2_ready[lane]
+                                      || cdb_has_tag(disp_pkt_rs2_tag[lane]);
         end
       end
     end

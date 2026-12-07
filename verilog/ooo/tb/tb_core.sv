@@ -12,43 +12,45 @@ module tb_core;
   // decode → rename
   logic      dec_valid;
   dispatch_t dec_pkt;
-  logic      dec_ready;
+  logic [WIDTH_CNT_W-1:0] dec_ready;
 
   // rename ↔ rob
-  logic                  rn_rob_valid, rn_rob_ready;
-  dispatch_t             rn_rob_pkt;
-  logic [ROB_IDX_W-1:0]  rob_alloc_idx;
-  logic [TAG_W-1:0]      rob_alloc_old_tag;
+  logic [DISPATCH_WIDTH-1:0] rn_rob_valid;
+  logic [WIDTH_CNT_W-1:0] rn_rob_ready;
+  dispatch_t [DISPATCH_WIDTH-1:0] rn_rob_pkt;
+  logic [DISPATCH_WIDTH-1:0][ROB_IDX_W-1:0] rob_alloc_idx;
+  logic [DISPATCH_WIDTH-1:0][TAG_W-1:0] rob_alloc_old_tag;
 
   // rename → rs
-  logic      rn_disp_valid, rs_disp_ready;
-  dispatch_t rn_disp_pkt;
+  logic [DISPATCH_WIDTH-1:0] rn_disp_valid;
+  logic [WIDTH_CNT_W-1:0] rs_disp_ready;
+  dispatch_t [DISPATCH_WIDTH-1:0] rn_disp_pkt;
 
   // CDB / commit / flush
   cdb_t    cdb;
-  commit_t commit;
-  logic    commit_info_valid;
-  logic [TAG_W-1:0] commit_old_tag;
+  commit_t [COMMIT_WIDTH-1:0] commit;
+  logic [COMMIT_WIDTH-1:0] commit_info_valid;
+  logic [COMMIT_WIDTH-1:0][TAG_W-1:0] commit_old_tag;
   flush_t  flush;
-  logic    ckpt_release_valid;
-  logic [ROB_IDX_W-1:0] ckpt_release_rob_idx;
-  logic    rob_branch_update_valid;
+  logic [CDB_WIDTH-1:0] ckpt_release_valid;
+  logic [CDB_WIDTH-1:0][ROB_IDX_W-1:0] ckpt_release_rob_idx;
+  logic [CDB_WIDTH-1:0] rob_branch_update_valid;
 
   // PRF alloc / read
-  logic prf_alloc_valid;
-  logic [TAG_W-1:0] prf_alloc_tag;
-  logic [ROB_IDX_W-1:0] prf_alloc_rob_idx;
-  logic [TAG_W-1:0] prf_raddr1, prf_raddr2;
-  logic [31:0] prf_rdata1, prf_rdata2;
+  logic [DISPATCH_WIDTH-1:0] prf_alloc_valid;
+  logic [DISPATCH_WIDTH-1:0][TAG_W-1:0] prf_alloc_tag;
+  logic [DISPATCH_WIDTH-1:0][ROB_IDX_W-1:0] prf_alloc_rob_idx;
+  logic [PRF_READ_PORTS-1:0][TAG_W-1:0] prf_raddr;
+  logic [PRF_READ_PORTS-1:0][31:0] prf_rdata;
 
   rename u_rename (
     .clk(clk), .rst(rst),
-    .dec_valid(dec_valid), .dec_ready(dec_ready), .dec_pkt(dec_pkt),
-    .rob_alloc_valid(rn_rob_valid), .rob_alloc_ready(rn_rob_ready),
+    .dec_valid(DISPATCH_WIDTH'(dec_valid)), .dec_ready_count(dec_ready), .dec_pkt((DISPATCH_WIDTH*DISPATCH_BITS)'(dec_pkt)),
+    .rob_alloc_valid(rn_rob_valid), .rob_alloc_ready_count(rn_rob_ready),
     .rob_alloc_pkt(rn_rob_pkt), .rob_alloc_idx(rob_alloc_idx),
     .rob_alloc_old_tag(rob_alloc_old_tag),
-    .disp_valid(rn_disp_valid), .disp_ready(rs_disp_ready), .disp_pkt(rn_disp_pkt),
-    .cdb(cdb),
+    .disp_valid(rn_disp_valid), .disp_ready_count(rs_disp_ready), .disp_pkt(rn_disp_pkt),
+    .cdb((CDB_WIDTH*CDB_BITS)'(cdb)),
     .commit_valid(commit_info_valid), .commit_old_tag(commit_old_tag),
     .flush(flush),
     .ckpt_release_valid(ckpt_release_valid),
@@ -59,10 +61,10 @@ module tb_core;
 
   rob u_rob (
     .clk(clk), .rst(rst),
-    .rob_alloc_valid(rn_rob_valid), .rob_alloc_ready(rn_rob_ready),
+    .rob_alloc_valid(rn_rob_valid), .rob_alloc_ready_count(rn_rob_ready),
     .rob_alloc_pkt(rn_rob_pkt), .rob_alloc_old_tag(rob_alloc_old_tag),
     .rob_alloc_idx(rob_alloc_idx),
-    .cdb(cdb), .commit(commit),
+    .cdb((CDB_WIDTH*CDB_BITS)'(cdb)), .commit(commit),
     .commit_info_valid(commit_info_valid), .commit_old_tag(commit_old_tag),
     .flush(flush),
     .ckpt_release_valid(ckpt_release_valid),
@@ -74,9 +76,8 @@ module tb_core;
     .clk(clk), .rst(rst),
     .alloc_valid(prf_alloc_valid), .alloc_tag(prf_alloc_tag),
     .alloc_rob_idx(prf_alloc_rob_idx),
-    .cdb(cdb),
-    .raddr1(prf_raddr1), .raddr2(prf_raddr2),
-    .rdata1(prf_rdata1), .rdata2(prf_rdata2)
+    .cdb((CDB_WIDTH*CDB_BITS)'(cdb)),
+    .raddr(prf_raddr), .rdata(prf_rdata)
   );
 
   // ---------------- fake RS + completion ----------------
@@ -95,6 +96,7 @@ module tb_core;
       if (c_idx < 0 && q_valid[i] && q_delay[i] == 0)
         c_idx = i;
     if (c_idx >= 0) begin
+      cdb.pc        = q_pkt[c_idx].pc;
       cdb.valid     = 1'b1;
       cdb.tag       = q_pkt[c_idx].rd_tag;
       cdb.value     = 32'hA0000000 | {{(32-ROB_IDX_W){1'b0}}, q_pkt[c_idx].rob_idx};
@@ -175,15 +177,15 @@ module tb_core;
         push_done = 0;
         for (int i = 0; i < RSQ; i = i + 1)
           if (!push_done && !q_valid[i]) begin
-            q_pkt[i]   = rn_disp_pkt;
-            q_delay[i] = rn_disp_pkt.is_branch ? 8 : 2;
+            q_pkt[i]   = rn_disp_pkt[0];
+            q_delay[i] = rn_disp_pkt[0].is_branch ? 8 : 2;
             q_valid[i] = 1;
             q_count    = q_count + 1;
             obs_valid  = 1;
-            obs_pc     = rn_disp_pkt.pc;
-            obs_rs1_tag= rn_disp_pkt.rs1_tag;
-            obs_rs2_tag= rn_disp_pkt.rs2_tag;
-            obs_rd_tag = rn_disp_pkt.rd_tag;
+            obs_pc     = rn_disp_pkt[0].pc;
+            obs_rs1_tag= rn_disp_pkt[0].rs1_tag;
+            obs_rs2_tag= rn_disp_pkt[0].rs2_tag;
+            obs_rd_tag = rn_disp_pkt[0].rd_tag;
             push_done  = 1;
           end
       end
@@ -191,7 +193,7 @@ module tb_core;
 
       // 3) expected queue: push on ROB alloc
       if (rn_rob_valid && rn_rob_ready) begin
-        exp_q[exp_count] = rn_rob_pkt;
+        exp_q[exp_count] = rn_rob_pkt[0];
         exp_count = exp_count + 1;
       end
 
@@ -237,14 +239,14 @@ module tb_core;
       end
 
       // 5) commit check
-      if (commit.valid) begin
-        if (exp_count == 0) $fatal(1, "commit with empty expected queue idx=%0d", commit.rob_idx);
-        if (exp_q[0].rob_idx !== commit.rob_idx)
+      for (int lane = 0; lane < COMMIT_WIDTH; lane++) if (commit[lane].valid) begin
+        if (exp_count == 0) $fatal(1, "commit with empty expected queue idx=%0d", commit[lane].rob_idx);
+        if (exp_q[0].rob_idx !== commit[lane].rob_idx)
           $fatal(1, "commit order: got idx %0d, expected idx %0d pc %h",
-                 commit.rob_idx, exp_q[0].rob_idx, exp_q[0].pc);
-        if (exp_q[0].is_store !== commit.is_store)
+                 commit[lane].rob_idx, exp_q[0].rob_idx, exp_q[0].pc);
+        if (exp_q[0].is_store !== commit[lane].is_store)
           $fatal(1, "commit is_store mismatch pc=%h got %0b exp %0b",
-                 exp_q[0].pc, commit.is_store, exp_q[0].is_store);
+                 exp_q[0].pc, commit[lane].is_store, exp_q[0].is_store);
         commit_pc_dbg = exp_q[0].pc;
         if (exp_q[0].pc == 32'h1000) seen_p1_commit = 1;
         commit_count = commit_count + 1;
@@ -286,6 +288,7 @@ module tb_core;
       dec_pkt.use_rs2 = use2;
       dec_pkt.is_branch = is_branch;
       dec_pkt.is_store = is_store;
+      #1;
       while (!dec_ready) @(negedge clk);
       @(posedge clk);
       @(negedge clk);
@@ -296,7 +299,7 @@ module tb_core;
   int timeout;
   initial begin
     dec_valid = 0; dec_pkt = '0;
-    prf_raddr1 = 0; prf_raddr2 = 0;
+    prf_raddr = '0;
     repeat (5) @(posedge clk);
     rst = 0;
     @(posedge clk);
@@ -361,9 +364,9 @@ module tb_core;
     if (exp_count != 0) $fatal(1, "expected queue not empty: %0d", exp_count);
 
     // x0 read must be 0
-    prf_raddr1 = 0; prf_raddr2 = 0;
+    prf_raddr = '0;
     #1;
-    if (prf_rdata1 !== 0 || prf_rdata2 !== 0) $fatal(1, "x0 read not zero");
+    if (prf_rdata !== '0) $fatal(1, "x0 read not zero");
 
     if (flush_count != 1) $fatal(1, "phase1 flush_count got %0d exp 1", flush_count);
     $display("PHASE1_PASS commits=%0d", commit_count);

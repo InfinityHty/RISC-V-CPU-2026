@@ -6,13 +6,13 @@
 ## 通用约定
 
 1. **时钟/复位**：内部统一 `clk` / `rst`，复位高电平有效（顶层 `clock`/`reset` 直接透传）。
-2. **握手**：跨模块一律 valid/ready。事务在 `valid && ready` 的时钟沿生效。
+2. **握手**：请求通道在 `valid && ready` 的上升沿接收。多路派发使用可接收数量，广播在 valid 的周期生效。
 3. **防组合环**：发送方 `valid` 的组合逻辑不得依赖接收方 `ready`；数据通路同理。
 4. **结构体负载**：`cdb_t` / `commit_t` / `flush_t` 自带 `valid`，无独立 ready（广播型，接收方当拍消费）；`dispatch_t` / `issue_t` 是纯负载，配独立 valid/ready。
-5. **命名**：`student_top.sv` 中的跨模块线网名 = `前模块_信号含义`（如 `rn_disp_pkt`）。
-6. **参数**：一律引用 `cpu_pkg` 中的 localparam，模块内禁止硬编码宽度/深度。调参只改 `cpu_pkg.sv`。
+5. **命名**：`ooo/student_top_ooo.sv` 中的跨模块线网名 = `前模块_信号含义`（如 `rn_disp_pkt`）。
+6. **参数**：公共宽度、ROB、RS、PRF 和缓存容量参数定义在 `cpu_pkg.sv`；各模块内部的请求队列另有局部深度。
 
-## 第一版参数
+## 当前参数
 
 ```systemverilog
 FETCH_WIDTH = 4;
@@ -26,10 +26,10 @@ RS_DEPTH = 32;
 PRF_SIZE = 64;         // tag 0 固定给 x0
 CHECKPOINT_DEPTH = 16;
 PRF_READ_PORTS = 12;   // 4 ALU x2 + MUL x2 + LSU x2
-ICACHE_SETS = 128;     // 每行 4 word => 2 KiB
-ICACHE_LINE_WORDS = 4;
-DCACHE_SETS = 1024;    // 每行 4 word => 4 KiB
-DCACHE_LINE_WORDS = 4;
+ICACHE_SETS = 128;     // 每行 16 word => 8 KiB
+ICACHE_LINE_WORDS = 16;
+DCACHE_SETS = 256;     // 每行 32 word => 32 KiB
+DCACHE_LINE_WORDS = 32;
 BPRED_ENTRIES = 64;    // BTB/BHT 项数
 ```
 
@@ -45,13 +45,13 @@ A 的模块全部按程序序工作，B 的模块全部按数据就绪工作。�
 `rename → rs`：
 
 ```systemverilog
-disp_valid / disp_ready / disp_pkt(dispatch_t)
+disp_valid / disp_ready_count / disp_pkt
 ```
 
 `rename → rob`：
 
 ```systemverilog
-rob_alloc_valid / rob_alloc_ready / rob_alloc_pkt(dispatch_t) / rob_alloc_idx
+rob_alloc_valid / rob_alloc_ready_count / rob_alloc_pkt / rob_alloc_idx
 rob_alloc_old_tag   // rd_arch 原来的物理 tag，提交时归还 free list
 ```
 
@@ -72,9 +72,7 @@ rob_alloc_old_tag   // rd_arch 原来的物理 tag，提交时归还 free list
 
 **tag 约定**：物理 tag 0 固定给 x0；`PRF[0]` 读恒 0；无目的指令的 `rd_tag=0`。
 
-**握手注意**：rename 需要同时拿到 ROB 表项和 RS 空位才接收译码结果，因此
-`disp_valid` 与 `disp_ready` 是同拍原子握手。B 的 `rs_disp_ready` 必须是纯占用率信号，
-**不得组合依赖 `disp_valid` 或 `disp_pkt`**，否则会形成组合环。
+每拍从 lane 0 开始，rename 按程序序接受连续指令，数量受 ROB、RS、空闲 tag 和分支快照容量共同限制。每个已接受的 lane 同时写入 ROB 和 RS；`dec_ready_count` 通知 IFU 本拍移除的条数。
 
 ## ② B→A：CDB 完成广播
 
@@ -105,8 +103,8 @@ commit_bus(commit_t)
 
 - ROB **每条退休指令都拉高** `commit.valid`；LSU 只看 `commit.valid && commit.is_store`。
 - store 必须等到对应 `commit` 出现后才真正发往 D-Cache。
-- **已提交 store 不可被后续 flush 清除**：LSU 需要 committed store queue。ROB 在发出 commit 后即退休该 store，并释放物理寄存器；LSU 必须已经保存地址和数据。
-- store 在地址和数据已安全存入 store buffer 后，先通过 CDB 广播完成（`tag=0`），ROB 才能退休并发出 commit；真正写内存后不再产生第二次 CDB。
+- 当 store 地址入队后，LSU 通过 CDB 返回一次完成（`tag=0`）。若数据未就绪，SQ 保存 `rs2_tag` 和字节掩码，监听各路 CDB。匹配 tag 后补齐写数据。
+- SQ 按序写出队头 store，要求该项已退休、数据已就绪且未被冲刷。后续 flush 保留已退休项。
 
 ## ④ A→全体：执行时误预测冲刷
 
@@ -156,14 +154,14 @@ ckpt_release_rob_idx
 prf_alloc_valid / prf_alloc_tag / prf_alloc_rob_idx
 
 // rs ↔ prf
-prf_raddr1/2, prf_rdata1/2
+prf_raddr[PRF_READ_PORTS], prf_rdata[PRF_READ_PORTS]
 ```
 
 ### rename 的 checkpoint 方案
 
 - `rRAT[32]`：当前重命名映射；**不需要 cRAT**。
 - 每条控制流指令（`is_branch`）在 rename 时拍一张 `rRAT` 快照，
-  存到 8 项 checkpoint pool，用 `rob_idx` 标识。
+  存到 16 项 checkpoint pool，用 `rob_idx` 标识。
 - 快照在**该分支自己的 rd 映射更新之后**拍摄，因此 JAL/JALR 的 link rd 在 flush 后仍然保留。
 - 分支预测正确：ROB 发 `ckpt_release_valid`，rename 释放对应快照。
 - 分支误预测：ROB 发 `flush`；rename：
@@ -177,8 +175,9 @@ prf_raddr1/2, prf_rdata1/2
 ### PRF 读口
 
 PRF 有 12 个组合读口：4 个 ALU lane ×2 + MUL ×2 + LSU ×2。
-RS 选择最老的就绪指令，避免年轻访存操作在 LSU 反压时挡住更老、可解决提交依赖的 ALU/分支指令；
-所有访存操作还额外按程序年龄发射。
+RS 对 ALU 循环选取就绪项。ALU lane 0 也能执行 MUL。独立乘除单元优先选就绪的 DIV/DIVU，再按 ROB 年龄选取，同一 MUL 只能送往一个单元。访存先选最老项，再检查操作数。store 只需地址操作数就绪即可发射，`issue_pkt.d.rs2_ready` 表示数据是否能在发射时捕获。
+
+乘除单元使用 radix-4 长除法，默认每拍生成 16 位商；若高位商全零，可在一拍完成。单项结果缓存按输入值及有符号模式匹配，可复用同一次除法的商和余数。
 
 ## ⑥ 访存内部链路
 
@@ -191,10 +190,11 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 - AXI 从机握手后最早下一拍响应，默认延迟 10 拍；地址 4 字节对齐。
 - 响应 `resp_valid` 必须是**单拍脉冲**，没有 ready，接收方必须当拍消费。
 - LSU 负责有效地址计算、AXI 字地址对齐、store 数据移位/wstrb 和 load 提取/扩展；D-Cache 接收对齐字访问。
-- 第一版数据侧最多一个 outstanding；RS 按程序年龄发射访存，年轻 load 不越过未完成的年老 store。
-- D-Cache 为 1024 set × 4 word（4 KiB）直接映射、写穿、no-write-allocate；
-  8 项写队列，store 命中同时更新数据阵列，没有脏行回写；MMIO 不缓存。
-- I-Cache 对 AXI 只保持一个 outstanding 行 refill；对 IFU 支持每拍 accept 一个请求，
+- AXI 主控用 16 项来源 FIFO 跟踪在途读请求，I/D 读轮流仲裁，AR 寄存器在反压时保持选中的地址和来源，握手当拍可接收下一笔读；写地址、写数据和写响应各自独立推进。
+- LSU 的 16 项 SQ 对每个请求字节选择同地址最新的 store；全部请求字节可用时直接转发。若同字地址有待提交 store，且请求的字节不能全部转发，load 等待。其他字地址可进入 8 项 load 队列。
+- D-Cache 为 256 set × 32 word（32 KiB）直接映射、写穿、no-write-allocate；
+  16 项写队列允许多个在途写请求，store 命中同时更新数据阵列；MMIO 不缓存。读缺失按关键字优先请求并在关键字返回时响应 load，同时继续填充整行。
+- I-Cache 可连续发送一行的 16 个读请求，对 IFU 支持每拍 accept 一个命中请求；
   IFU 内部用 4 项请求 FIFO 保存 PC/预测信息，响应按请求顺序返回。
 - 停机约定：向 `0x80000000` 写 32 位（WSTRB=4'hf），WDATA 即返回码。
 
@@ -208,17 +208,17 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 - 查询：IFU 用当前 `fetch_pc` 组合查询 `pred_taken/pred_target`；
   `pred_taken=0` 时 `pred_target = pc+4`。
 - 更新：ROB 输出 `branch_update_valid = cdb_hit && cdb.is_branch`；
-  顶层用 CDB 的 `pc/correct_pc` 驱动 bpred。第一版在执行时更新，可能被少量
-  错误路径分支污染，后续可改为提交时更新。
+  顶层用 CDB 的 `pc/correct_pc` 驱动 bpred。当前在执行时更新，通过 ROB 的有效位和 squash mask 过滤已失效分支。
 
 ### I-Cache
 
-- `ICACHE_SETS` 和 `ICACHE_LINE_WORDS` 都必须是 2 的幂（当前 128 × 4），
-  SRAM 地址用 `{index, word_offset}` 拼接；`BPRED_ENTRIES` 也建议取 2 的幂。
-- 直接映射，128 set × 4 word = 2 KiB；数据阵列用 `sram_fakeram`，
+- `ICACHE_SETS` 和 `ICACHE_LINE_WORDS` 都必须是 2 的幂（当前 128 × 16），
+  SRAM 以 index 取整行，word_offset 选择行内指令；`BPRED_ENTRIES` 也建议取 2 的幂。
+- 直接映射，128 set × 16 word = 8 KiB；数据阵列用 `sram_fakeram`，
   tag/valid 用触发器。
 - 命中：accept 后下一拍返回；命中响应那一拍可以继续 accept 下一个请求。
-- 缺失：顺序 refill 整行（4 个 word，每个 word 一次 AXI 读），完成后返回原请求 word。
+- 缺失：顺序发起整行 16 个 word 的 AXI 读，完成后返回整行。IFU 每次最多取 4 条，
+  IFU 同时保留两条行数据；相邻两行均命中时可以一次跨行取指，组内遇预测跳转则截断。
 - flush：放弃当前待返回请求；若正在 refill，继续填完当前行但抑制 `resp_valid`。
 - 接口：`fetch_valid/fetch_addr/fetch_ready/resp_valid/resp_data` +
   `mem_req_*/mem_resp_*`，并新增 `flush_t flush` 输入。
@@ -232,31 +232,16 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 - **port 声明和局部变量里的 package 类型必须写全限定名**，如
   `cpu_pkg::dispatch_t`、`cpu_pkg::cdb_t`、`cpu_pkg::opcode_e`；
 - enum 字面量写 `cpu_pkg::OP_ADDI`；
-- RS 的完整结构体表项使用 `logic [$bits(disp_pkt)-1:0] entries [RS_DEPTH]` 存储，
-  发射选择和 PRF 地址使用显式字段数组，避免 Yosys 将结构体数组字段错误地常量折叠。
+- 多路数据包在模块端口按 `logic [LANES-1:0][PACKET_BITS-1:0]` 传输。每个 lane 用常量索引单独赋给标量结构体，再读取字段。包宽由 `cpu_pkg` 的 `$bits` 推导，避免 Yosys 将结构体数组错误展开成单比特信号。
 
-Verilator 和 Icarus 也接受这种写法。
+## 集成测试
 
-## 调试与验证
+默认 filelist 选择 `ooo/student_top_ooo.sv` 中的顶层 `student_top`。在仓库根目录运行：
 
-- 统一用 `make run PROGRAM=... EXPECTED=... LOG=run.log` + `$display` 打日志。
-- 日志格式：`[%0t] [模块名] 事件 关键字段`。
-- 本地 correctness 长用例需要提高周期上限：`make test MAX_CYCLES=200000000`。
-  默认 1,000,000 会让 `correctness_pi` / `qsort` / `tak` 等被误判超时。
+```sh
+make test MAX_CYCLES=1000000 LATENCY=10
+make perf MAX_CYCLES=1000000 LATENCY=10
+make synth MODE=opt
+```
 
-## 当前状态
-
-- **默认构建已切换到 OoO**：`verilog/filelist.f` 使用 `ooo/student_top_ooo.sv`，
-  基线五级流水线源码仍保留但不参与默认构建。
-- A 侧实现 RV32IM 译码、RAT/checkpoint、ROB 按序提交、PRF owner 保护、IFU、
-  2 KiB I-Cache 和 BTB/BHT 分支预测。
-- B 侧实现最老就绪优先的统一 RS、4 个单周期 ALU、乘法与 2 拍 16-bit/cycle
-  迭代除法、单在途 LSU、committed store 放行、4 KiB 写穿 D-Cache（8 项写队列）、
-  4 条 CDB 和 AXI4-Lite 主控。
-- `make test MAX_CYCLES=200000000`：19/19 correctness 通过（当前 4 宽实现）。
-- 14/14 A/B 定向测试通过；B 侧覆盖 ALU、RS、CDB、MULDIV、LSU、D-Cache 和
-  AXI 主控，测试位于 `verilog/ooo/tb/`，运行方法见 `verilog/ooo/tb/README.md`。
-- 当前暂不追求 perf 指标；perf 结果需要在本轮正确性修复后重新测量。
-- 旧的 synthesis/perf 数据（面积 14,247 µm²、39.62 MHz、IPC 0.1944）对应
-  1 宽 / 1 KiB D-Cache 版本，已经被当前 4 宽 / 4 KiB D-Cache 版本取代；
-  需要重新运行 `make perf` 和 `make synth` 后再更新。
+在无 FUSE 的系统使用课程 AppImage 时，可先设置 `export APPIMAGE_EXTRACT_AND_RUN=1`。本轮首次集成的 `correctness_pi` 运行 968,502 周期，六项性能测试的 IPC 几何平均约为 1.322。面积和最高频率须使用相同 RTL 的 opt 报告核对。模块级回归的构建方式见 [定向测试说明](../verilog/ooo/tb/README.md)。

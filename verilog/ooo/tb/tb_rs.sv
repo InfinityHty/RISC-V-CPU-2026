@@ -4,25 +4,27 @@ module tb_rs;
   logic clk = 0, rst = 1;
   always #5 clk = ~clk;
 
-  logic disp_valid, disp_ready;
-  dispatch_t disp_pkt;
-  cdb_t cdb;
+  logic [ROB_IDX_W-1:0] rob_head_idx = '0;
+  logic [DISPATCH_WIDTH-1:0] disp_valid;
+  logic [WIDTH_CNT_W-1:0] disp_ready_count;
+  dispatch_t [DISPATCH_WIDTH-1:0] disp_pkt;
+  cdb_t [CDB_WIDTH-1:0] cdb;
   flush_t flush;
-  logic [TAG_W-1:0] prf_raddr1, prf_raddr2;
-  logic [31:0] prf_rdata1, prf_rdata2;
-  logic alu_issue_valid, alu_issue_ready;
-  logic mul_issue_valid, mul_issue_ready;
-  logic lsu_issue_valid, lsu_issue_ready;
-  issue_t alu_issue_pkt, mul_issue_pkt, lsu_issue_pkt;
-
+  logic [PRF_READ_PORTS-1:0][TAG_W-1:0] prf_raddr;
+  logic [PRF_READ_PORTS-1:0][31:0] prf_rdata;
+  logic [ALU_COUNT-1:0] alu_issue_valid, alu_issue_ready;
+  issue_t [ALU_COUNT-1:0] alu_issue_pkt;
+  logic mul_issue_valid, mul_issue_ready, lsu_issue_valid, lsu_issue_ready;
+  issue_t mul_issue_pkt, lsu_issue_pkt;
   rs dut (.*);
 
   logic [31:0] prf [PRF_SIZE];
   always_comb begin
-    prf_rdata1 = (prf_raddr1 == 0) ? 0 :
-      ((cdb.valid && cdb.tag == prf_raddr1) ? cdb.value : prf[prf_raddr1]);
-    prf_rdata2 = (prf_raddr2 == 0) ? 0 :
-      ((cdb.valid && cdb.tag == prf_raddr2) ? cdb.value : prf[prf_raddr2]);
+    for (int i = 0; i < PRF_READ_PORTS; i++) begin
+      prf_rdata[i] = prf_raddr[i] == 0 ? 0 : prf[prf_raddr[i]];
+      if (prf_raddr[i] != 0 && cdb[CDB_WIDTH-1].valid && cdb[CDB_WIDTH-1].tag == prf_raddr[i])
+        prf_rdata[i] = cdb[CDB_WIDTH-1].value;
+    end
   end
 
   task automatic send(input opcode_e op, input logic [31:0] pc,
@@ -32,17 +34,17 @@ module tb_rs;
     begin
       @(negedge clk);
       disp_pkt = '0;
-      disp_pkt.op = op;
-      disp_pkt.pc = pc;
-      disp_pkt.rob_idx = rob_idx;
-      disp_pkt.rs1_tag = tag1;
-      disp_pkt.rs2_tag = tag2;
-      disp_pkt.rs1_ready = ready1;
-      disp_pkt.rs2_ready = ready2;
-      disp_pkt.use_rs1 = 1;
-      disp_pkt.use_rs2 = 1;
+      disp_pkt[0].op = op;
+      disp_pkt[0].pc = pc;
+      disp_pkt[0].rob_idx = rob_idx;
+      disp_pkt[0].rs1_tag = tag1;
+      disp_pkt[0].rs2_tag = tag2;
+      disp_pkt[0].rs1_ready = ready1;
+      disp_pkt[0].rs2_ready = ready2;
+      disp_pkt[0].use_rs1 = 1;
+      disp_pkt[0].use_rs2 = 1;
       disp_valid = 1;
-      while (!disp_ready) @(negedge clk);
+      while (disp_ready_count == 0) @(negedge clk);
       @(posedge clk);
       @(negedge clk);
       disp_valid = 0;
@@ -56,11 +58,11 @@ module tb_rs;
       while (!alu_issue_valid && timeout < 30) begin
         @(negedge clk); timeout++;
       end
-      if (!alu_issue_valid || alu_issue_pkt.d.pc !== pc)
+      if (!alu_issue_valid || alu_issue_pkt[0].d.pc !== pc)
         $fatal(1, "ALU issue pc got=%h valid=%b expected=%h",
-               alu_issue_pkt.d.pc, alu_issue_valid, pc);
-      if (alu_issue_pkt.rs1_val !== value)
-        $fatal(1, "ALU operand got=%h expected=%h", alu_issue_pkt.rs1_val, value);
+               alu_issue_pkt[0].d.pc, alu_issue_valid, pc);
+      if (alu_issue_pkt[0].rs1_val !== value)
+        $fatal(1, "ALU operand got=%h expected=%h", alu_issue_pkt[0].rs1_val, value);
       @(posedge clk);
       @(negedge clk);
     end
@@ -69,7 +71,7 @@ module tb_rs;
   issue_t held;
   initial begin
     disp_valid = 0; disp_pkt = '0; cdb = '0; flush = '0;
-    alu_issue_ready = 1; mul_issue_ready = 1; lsu_issue_ready = 1;
+    alu_issue_ready = '1; mul_issue_ready = 1; lsu_issue_ready = 1;
     for (int i = 0; i < PRF_SIZE; i++) prf[i] = 32'h1000 + i;
     repeat (3) @(posedge clk);
     @(negedge clk); rst = 0;
@@ -78,10 +80,10 @@ module tb_rs;
     send(OP_ADDI, 32'h104, 2, 0, 1, 0, 1);
     wait_alu(32'h104, 0);
     @(negedge clk);
-    cdb.valid = 1; cdb.tag = 5; cdb.value = 32'hdeadbeef;
+    cdb[CDB_WIDTH-1].valid = 1; cdb[CDB_WIDTH-1].tag = 5; cdb[CDB_WIDTH-1].value = 32'hdeadbeef;
     #1;
-    if (!alu_issue_valid || alu_issue_pkt.d.pc != 32'h100 ||
-        alu_issue_pkt.rs1_val != 32'hdeadbeef)
+    if (!alu_issue_valid || alu_issue_pkt[0].d.pc != 32'h100 ||
+        alu_issue_pkt[0].rs1_val != 32'hdeadbeef)
       $fatal(1, "same-cycle CDB wakeup/bypass failed");
     @(posedge clk);
     @(negedge clk); cdb = '0;
@@ -89,13 +91,13 @@ module tb_rs;
     alu_issue_ready = 0;
     send(OP_ADDI, 32'h200, 3, 0, 1, 0, 1);
     while (!alu_issue_valid) @(negedge clk);
-    held = alu_issue_pkt;
+    held = alu_issue_pkt[0];
     repeat (3) begin
       @(posedge clk); @(negedge clk);
-      if (!alu_issue_valid || alu_issue_pkt !== held)
+      if (!alu_issue_valid || alu_issue_pkt[0] !== held)
         $fatal(1, "stalled issue changed");
     end
-    alu_issue_ready = 1;
+    alu_issue_ready = '1;
     @(posedge clk); @(negedge clk);
 
     send(OP_ADD, 32'h300, 4, 8, 0, 0, 1);
@@ -104,13 +106,13 @@ module tb_rs;
     flush.valid = 1; flush.squash_mask[5] = 1;
     @(posedge clk);
     @(negedge clk); flush = '0;
-    cdb.valid = 1; cdb.tag = 8; cdb.value = 8;
+    cdb[CDB_WIDTH-1].valid = 1; cdb[CDB_WIDTH-1].tag = 8; cdb[CDB_WIDTH-1].value = 8;
     #1;
     wait_alu(32'h300, 8);
-    cdb.tag = 9; cdb.value = 9;
+    cdb[CDB_WIDTH-1].tag = 9; cdb[CDB_WIDTH-1].value = 9;
     repeat (4) begin
       @(posedge clk); @(negedge clk);
-      if (alu_issue_valid && alu_issue_pkt.d.pc == 32'h304)
+      if (alu_issue_valid && alu_issue_pkt[0].d.pc == 32'h304)
         $fatal(1, "squashed entry issued");
     end
     cdb = '0;
@@ -126,6 +128,9 @@ module tb_rs;
       $fatal(1, "second memory did not issue second");
     @(posedge clk); @(negedge clk);
 
+    send(OP_SH, 32'h500, 8, 3, 1, 16, 0);
+    if (!lsu_issue_valid || lsu_issue_pkt.d.rs2_ready || lsu_issue_pkt.d.rs2_tag != 16)
+      $fatal(1, "store address did not issue ahead of unavailable data");
     $display("TB_RS_PASS");
     $finish;
   end

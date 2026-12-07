@@ -27,9 +27,10 @@ module student_top
   assign clk = clock;
   assign rst = reset;
 
-  cpu_pkg::cdb_t [CDB_WIDTH-1:0] cdb_bus;
-  cpu_pkg::commit_t [COMMIT_WIDTH-1:0] commit_bus;
+  logic [CDB_WIDTH-1:0][CDB_BITS-1:0] cdb_bus;
+  logic [COMMIT_WIDTH-1:0][COMMIT_BITS-1:0] commit_bus;
   cpu_pkg::flush_t flush_bus;
+  logic [ROB_IDX_W-1:0] rob_head_idx;
 
   logic [FETCH_WIDTH-1:0] if_instr_valid;
   logic [WIDTH_CNT_W-1:0] if_instr_ready_count;
@@ -54,10 +55,10 @@ module student_top
 
   logic [DISPATCH_WIDTH-1:0] dec_valid;
   logic [WIDTH_CNT_W-1:0] dec_ready_count;
-  cpu_pkg::dispatch_t [DISPATCH_WIDTH-1:0] dec_pkt;
+  logic [DISPATCH_WIDTH-1:0][DISPATCH_BITS-1:0] dec_pkt;
   logic [DISPATCH_WIDTH-1:0] rn_rob_valid;
   logic [WIDTH_CNT_W-1:0] rn_rob_ready_count;
-  cpu_pkg::dispatch_t [DISPATCH_WIDTH-1:0] rn_rob_pkt;
+  logic [DISPATCH_WIDTH-1:0][DISPATCH_BITS-1:0] rn_rob_pkt;
   logic [DISPATCH_WIDTH-1:0][ROB_IDX_W-1:0] rob_alloc_idx;
   logic [DISPATCH_WIDTH-1:0][TAG_W-1:0] rob_alloc_old_tag;
   logic [COMMIT_WIDTH-1:0] rob_commit_info_valid;
@@ -69,17 +70,17 @@ module student_top
   logic [DISPATCH_WIDTH-1:0][ROB_IDX_W-1:0] rn_prf_alloc_rob_idx;
   logic [DISPATCH_WIDTH-1:0] rn_disp_valid;
   logic [WIDTH_CNT_W-1:0] rs_disp_ready_count;
-  cpu_pkg::dispatch_t [DISPATCH_WIDTH-1:0] rn_disp_pkt;
+  logic [DISPATCH_WIDTH-1:0][DISPATCH_BITS-1:0] rn_disp_pkt;
 
   logic [PRF_READ_PORTS-1:0][TAG_W-1:0] rs_prf_raddr;
   logic [PRF_READ_PORTS-1:0][31:0] prf_rdata;
   logic [ALU_COUNT-1:0] rs_alu_issue_valid, alu_issue_ready;
-  cpu_pkg::issue_t [ALU_COUNT-1:0] rs_alu_issue_pkt;
+  logic [ALU_COUNT-1:0][ISSUE_BITS-1:0] rs_alu_issue_pkt;
   logic rs_mul_issue_valid, mul_issue_ready;
   cpu_pkg::issue_t rs_mul_issue_pkt;
   logic rs_lsu_issue_valid, lsu_issue_ready;
   cpu_pkg::issue_t rs_lsu_issue_pkt;
-  cpu_pkg::cdb_t [ALU_COUNT-1:0] alu_result;
+  logic [ALU_COUNT-1:0][CDB_BITS-1:0] alu_result;
   cpu_pkg::cdb_t mul_result, lsu_result;
   logic [ALU_COUNT-1:0] alu_result_ready;
   logic mul_result_ready, lsu_result_ready;
@@ -96,8 +97,19 @@ module student_top
   logic [31:0] dc_mem_req_addr, dc_mem_req_wdata;
   logic [3:0] dc_mem_req_wstrb;
   logic dc_mem_req_write, dc_mem_resp_valid;
+  logic dc_mem_resp_write;
   logic [31:0] dc_mem_resp_data;
 
+
+
+  wire [CDB_WIDTH-1:0][32-1:0] cdb_bus_pc;
+  wire [CDB_WIDTH-1:0][32-1:0] cdb_bus_correct_pc;
+  for (genvar lane = 0; lane < CDB_WIDTH; lane++) begin : g_cdb_bus_fields
+    cpu_pkg::cdb_t packet;
+    assign packet = cdb_bus[lane];
+    assign cdb_bus_pc[lane] = packet.pc;
+    assign cdb_bus_correct_pc[lane] = packet.correct_pc;
+  end
   ifu u_ifu (
     .clk(clk), .rst(rst), .flush(flush_bus),
     .instr_valid(if_instr_valid), .instr_ready_count(if_instr_ready_count),
@@ -117,12 +129,13 @@ module student_top
     .mem_resp_data(ic_mem_resp_data)
   );
 
+  // always_comb是组合逻辑
   always_comb begin
     for (int i = 0; i < FETCH_WIDTH; i++) begin
       bp_query_pc[i] = if_req_addr + i * 4;
-      bp_update_pc[i] = cdb_bus[i].pc;
-      bp_update_taken[i] = cdb_bus[i].correct_pc != cdb_bus[i].pc + 32'd4;
-      bp_update_target[i] = cdb_bus[i].correct_pc;
+      bp_update_pc[i] = cdb_bus_pc[i];
+      bp_update_taken[i] = cdb_bus_correct_pc[i] != cdb_bus_pc[i] + 32'd4;
+      bp_update_target[i] = cdb_bus_correct_pc[i];
     end
   end
 
@@ -164,7 +177,7 @@ module student_top
     .clk(clk), .rst(rst), .rob_alloc_valid(rn_rob_valid),
     .rob_alloc_ready_count(rn_rob_ready_count), .rob_alloc_pkt(rn_rob_pkt),
     .rob_alloc_old_tag(rob_alloc_old_tag), .rob_alloc_idx(rob_alloc_idx),
-    .cdb(cdb_bus), .commit(commit_bus),
+    .cdb(cdb_bus), .commit(commit_bus), .rob_head_idx(rob_head_idx),
     .commit_info_valid(rob_commit_info_valid), .commit_old_tag(rob_commit_old_tag),
     .flush(flush_bus), .ckpt_release_valid(rob_ckpt_release_valid),
     .ckpt_release_rob_idx(rob_ckpt_release_idx), .branch_update_valid(rob_branch_update_valid)
@@ -177,7 +190,7 @@ module student_top
   );
 
   rs u_rs (
-    .clk(clk), .rst(rst), .disp_valid(rn_disp_valid),
+    .clk(clk), .rst(rst), .rob_head_idx(rob_head_idx), .disp_valid(rn_disp_valid),
     .disp_ready_count(rs_disp_ready_count), .disp_pkt(rn_disp_pkt),
     .cdb(cdb_bus), .flush(flush_bus), .prf_raddr(rs_prf_raddr), .prf_rdata(prf_rdata),
     .alu_issue_valid(rs_alu_issue_valid), .alu_issue_ready(alu_issue_ready),
@@ -189,7 +202,7 @@ module student_top
 
   generate
     for (genvar a = 0; a < ALU_COUNT; a++) begin : g_alu
-      alu u_alu (
+      alu #(.HAS_MUL(a == 0)) u_alu (
         .clk(clk), .rst(rst), .flush(flush_bus), .issue_valid(rs_alu_issue_valid[a]),
         .issue_ready(alu_issue_ready[a]), .issue_pkt(rs_alu_issue_pkt[a]),
         .result_pkt(alu_result[a]), .result_ready(alu_result_ready[a])
@@ -233,7 +246,8 @@ module student_top
     .mem_req_valid(dc_mem_req_valid), .mem_req_ready(dc_mem_req_ready),
     .mem_req_addr(dc_mem_req_addr), .mem_req_wdata(dc_mem_req_wdata),
     .mem_req_wstrb(dc_mem_req_wstrb), .mem_req_write(dc_mem_req_write),
-    .mem_resp_valid(dc_mem_resp_valid), .mem_resp_data(dc_mem_resp_data)
+    .mem_resp_valid(dc_mem_resp_valid), .mem_resp_write(dc_mem_resp_write),
+    .mem_resp_data(dc_mem_resp_data)
   );
 
   axi_master u_axi_master (
@@ -244,6 +258,7 @@ module student_top
     .dm_req_ready(dc_mem_req_ready), .dm_req_addr(dc_mem_req_addr),
     .dm_req_wdata(dc_mem_req_wdata), .dm_req_wstrb(dc_mem_req_wstrb),
     .dm_req_write(dc_mem_req_write), .dm_resp_valid(dc_mem_resp_valid),
+    .dm_resp_write(dc_mem_resp_write),
     .dm_resp_data(dc_mem_resp_data), .araddr(araddr), .arvalid(arvalid),
     .arready(arready), .rdata(rdata), .rresp(rresp), .rvalid(rvalid), .rready(rready),
     .awaddr(awaddr), .awvalid(awvalid), .awready(awready), .wdata(wdata),

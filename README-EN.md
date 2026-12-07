@@ -92,8 +92,7 @@ You may implement your CPU in **any hardware description language** (e.g., Veril
 ├── testcases/                  # Official testcases (submodule)
 │   ├── correctness_*           # Functional correctness tests
 │   └── perf_*                  # Benchmark suites for IPC evaluation
-├── scripts/                    # Build scripts and simulation harness (Do not modify)
-└── packaging/                  # AppImage packaging and build scripts (You can remove it if you don't need)
+└── scripts/                    # Build scripts and simulation harness (Do not modify)
 ```
 
 ---

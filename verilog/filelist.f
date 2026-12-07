@@ -1,5 +1,5 @@
 # RTL paths are relative to this file in verilog/.
-# Default target: single-issue RV32IM out-of-order core with in-order commit.
+# Default target: four-wide RV32IM out-of-order core with in-order commit.
 # cpu_pkg.sv must remain first.
 
 ooo/cpu_pkg.sv

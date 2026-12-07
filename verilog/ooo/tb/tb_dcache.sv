@@ -12,8 +12,12 @@ module tb_dcache;
   logic mem_req_valid, mem_req_ready;
   logic [31:0] mem_req_addr, mem_req_wdata;
   logic [3:0] mem_req_wstrb;
-  logic mem_req_write, mem_resp_valid;
+  logic mem_req_write, mem_resp_valid, mem_resp_write;
   logic [31:0] mem_resp_data;
+
+  logic store_valid, store_ready;
+  logic [31:0] store_addr, store_wdata;
+  logic [3:0] store_wstrb;
 
   dcache dut (.*);
 
@@ -30,12 +34,15 @@ module tb_dcache;
     if (rst) begin
       pending <= 0;
       mem_resp_valid <= 0;
+      mem_resp_write <= 0;
       mem_req_count <= 0;
     end else begin
       mem_resp_valid <= 0;
+      mem_resp_write <= 0;
       if (pending) begin
         if (pending_delay == 0) begin
           mem_resp_valid <= 1;
+          mem_resp_write <= pending_write;
           mem_resp_data <= pending_write ? 0 : memory[pending_addr[9:2]];
           if (pending_write && pending_addr[31:28] == 0)
             for (int b = 0; b < 4; b++)
@@ -64,30 +71,49 @@ module tb_dcache;
     int timeout;
     begin
       @(negedge clk);
-      req_valid = 1;
-      req_write = write;
-      req_addr = addr;
-      req_wdata = wdata_i;
-      req_wstrb = strb;
-      while (!req_ready) @(negedge clk);
-      @(posedge clk); @(negedge clk);
-      req_valid = 0;
-      timeout = 0;
-      while (!resp_valid && timeout < 100) begin
-        @(negedge clk);
-        timeout++;
+      if (write) begin
+        store_valid = 1;
+        store_addr = addr;
+        store_wdata = wdata_i;
+        store_wstrb = strb;
+        #1;
+        timeout = 0;
+        while (!store_ready && timeout < 500) begin
+          @(negedge clk); timeout++;
+        end
+        if (!store_ready) $fatal(1, "store timeout addr=%h", addr);
+        @(posedge clk); @(negedge clk);
+        store_valid = 0;
+      end else begin
+        req_valid = 1;
+        req_write = 0;
+        req_addr = addr;
+        req_wdata = 0;
+        req_wstrb = 0;
+        #1;
+        timeout = 0;
+        while (!req_ready && timeout < 500) begin
+          @(negedge clk); timeout++;
+        end
+        if (!req_ready) $fatal(1, "load timeout addr=%h", addr);
+        @(posedge clk); @(negedge clk);
+        req_valid = 0;
+        timeout = 0;
+        while (!resp_valid && timeout < 500) begin
+          @(negedge clk); timeout++;
+        end
+        if (!resp_valid || resp_data !== expected)
+          $fatal(1, "load addr=%h got=%h expected=%h", addr, resp_data, expected);
+        @(posedge clk); @(negedge clk);
+        if (resp_valid) $fatal(1, "response not a pulse");
       end
-      if (!resp_valid || resp_data !== expected)
-        $fatal(1, "write=%b addr=%h got=%h expected=%h", write, addr,
-               resp_data, expected);
-      @(posedge clk); @(negedge clk);
-      if (resp_valid) $fatal(1, "response not a pulse");
     end
   endtask
 
   integer before_count;
   initial begin
     req_valid = 0; req_addr = 0; req_wdata = 0; req_wstrb = 0; req_write = 0;
+    store_valid = 0; store_addr = 0; store_wdata = 0; store_wstrb = 0;
     mem_resp_data = 0;
     for (int i = 0; i < 256; i++) memory[i] = 0;
     memory[4] = 32'h1122_3344;
@@ -98,8 +124,15 @@ module tb_dcache;
 
     before_count = mem_req_count;
     access(0, 32'h0000_0010, 0, 0, 32'h1122_3344);
-    if (mem_req_count - before_count != DCACHE_LINE_WORDS)
-      $fatal(1, "read miss did not refill one full line");
+    begin
+      int timeout;
+      timeout = 0;
+      while (mem_req_count - before_count < DCACHE_LINE_WORDS && timeout < 500) begin
+        @(negedge clk); timeout++;
+      end
+      if (mem_req_count - before_count != DCACHE_LINE_WORDS)
+        $fatal(1, "read miss did not request one full line");
+    end
 
     before_count = mem_req_count;
     access(0, 32'h0000_0010, 0, 0, 32'h1122_3344);

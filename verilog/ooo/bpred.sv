@@ -42,8 +42,8 @@ module bpred
     end else begin
       for (int u = 0; u < CDB_WIDTH; u++) begin
         if (update_valid[u]) begin
-          automatic logic [BPRED_IDX_W-1:0] idx;
-          automatic logic [BPRED_TAG_W-1:0] tag;
+          logic [BPRED_IDX_W-1:0] idx;
+          logic [BPRED_TAG_W-1:0] tag;
           idx = update_pc[u][BPRED_IDX_W+1:2];
           tag = update_pc[u][31:2+BPRED_IDX_W];
           if (update_taken[u]) begin

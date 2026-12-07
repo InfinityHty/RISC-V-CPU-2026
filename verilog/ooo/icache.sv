@@ -28,7 +28,7 @@ module icache
 
   logic [ICACHE_IDX_W-1:0] refill_idx;
   logic [ICACHE_TAG_W-1:0] refill_tag;
-  logic [ICACHE_OFF_W-1:0] refill_word;
+  logic [ICACHE_OFF_W:0] refill_sent, refill_received;
   logic [31:0] refill_line_addr;
   logic refill_abandon;
   logic [ICACHE_LINE_WORDS*32-1:0] resp_data_reg;
@@ -44,7 +44,7 @@ module icache
   logic [ICACHE_LINE_WORDS-1:0] sram_wmask;
 
   wire read_en = (state == ST_IDLE || state == ST_RESPOND) && fetch_valid && fetch_ready;
-  wire write_en = (state == ST_REFILL_WAIT) && mem_resp_valid;
+  wire write_en = (state == ST_REFILL_REQ || state == ST_REFILL_WAIT) && mem_resp_valid;
 
   always_comb begin
     sram_en = read_en || write_en;
@@ -53,8 +53,8 @@ module icache
     sram_wdata = '0;
     sram_wmask = '0;
     if (write_en) begin
-      sram_wdata[refill_word*32 +: 32] = mem_resp_data;
-      sram_wmask[refill_word] = 1'b1;
+      sram_wdata[refill_received[ICACHE_OFF_W-1:0]*32 +: 32] = mem_resp_data;
+      sram_wmask[refill_received[ICACHE_OFF_W-1:0]] = 1'b1;
     end
   end
 
@@ -78,8 +78,9 @@ module icache
   wire accept = fetch_valid && fetch_ready;
 
   assign mem_req_valid = (state == ST_REFILL_REQ);
-  assign mem_req_addr = refill_line_addr + (refill_word * 4);
-  wire last_refill_word = refill_word == ICACHE_OFF_W'(ICACHE_LINE_WORDS-1);
+  assign mem_req_addr = refill_line_addr + (refill_sent * 4);
+  wire last_refill_send = refill_sent == ICACHE_LINE_WORDS-1;
+  wire last_refill_response = refill_received == ICACHE_LINE_WORDS-1;
 
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -88,7 +89,8 @@ module icache
       req_hit <= 1'b0;
       refill_idx <= '0;
       refill_tag <= '0;
-      refill_word <= '0;
+      refill_sent <= '0;
+      refill_received <= '0;
       refill_line_addr <= '0;
       refill_abandon <= 1'b0;
       resp_data_reg <= '0;
@@ -113,7 +115,8 @@ module icache
               req_pending <= 1'b0;
               refill_idx <= q_idx;
               refill_tag <= q_tag;
-              refill_word <= '0;
+              refill_sent <= '0;
+              refill_received <= '0;
               refill_line_addr <= {fetch_addr[31:2+ICACHE_OFF_W], {(ICACHE_OFF_W+2){1'b0}}};
               refill_abandon <= 1'b0;
               state <= ST_REFILL_REQ;
@@ -134,7 +137,8 @@ module icache
               req_pending <= 1'b0;
               refill_idx <= q_idx;
               refill_tag <= q_tag;
-              refill_word <= '0;
+              refill_sent <= '0;
+              refill_received <= '0;
               refill_line_addr <= {fetch_addr[31:2+ICACHE_OFF_W], {(ICACHE_OFF_W+2){1'b0}}};
               refill_abandon <= 1'b0;
               state <= ST_REFILL_REQ;
@@ -143,27 +147,28 @@ module icache
         end
 
         ST_REFILL_REQ: begin
-          if (mem_req_valid && mem_req_ready)
-            state <= ST_REFILL_WAIT;
-        end
-
-        ST_REFILL_WAIT: begin
-          if (mem_resp_valid) begin
-            resp_data_reg[refill_word*32 +: 32] <= mem_resp_data;
-            if (last_refill_word) begin
-              valid[refill_idx] <= 1'b1;
-              tags[refill_idx*ICACHE_TAG_W +: ICACHE_TAG_W] <= refill_tag;
-              refill_abandon <= 1'b0;
-              state <= abandon_now ? ST_IDLE : ST_RESPOND;
-            end else begin
-              refill_word <= refill_word + 1'b1;
-              state <= ST_REFILL_REQ;
-            end
+          if (mem_req_valid && mem_req_ready) begin
+            refill_sent <= refill_sent + 1'b1;
+            if (last_refill_send)
+              state <= ST_REFILL_WAIT;
           end
         end
 
+        ST_REFILL_WAIT: begin end
+
         default: state <= ST_IDLE;
       endcase
+
+      if ((state == ST_REFILL_REQ || state == ST_REFILL_WAIT) && mem_resp_valid) begin
+        resp_data_reg[refill_received[ICACHE_OFF_W-1:0]*32 +: 32] <= mem_resp_data;
+        refill_received <= refill_received + 1'b1;
+        if (last_refill_response) begin
+          valid[refill_idx] <= 1'b1;
+          tags[refill_idx*ICACHE_TAG_W +: ICACHE_TAG_W] <= refill_tag;
+          refill_abandon <= 1'b0;
+          state <= abandon_now ? ST_IDLE : ST_RESPOND;
+        end
+      end
     end
   end
 

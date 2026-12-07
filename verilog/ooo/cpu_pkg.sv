@@ -1,8 +1,7 @@
 // cpu_pkg.sv — 全局参数与跨模块接口契约（两人唯一共同修改的文件）
 // 修改本文件中的类型/参数前必须先同步 docs/internal-interfaces.md 并通知对方。
 //
-// 第一版 OoO 参数：1 宽发射/提交/单 CDB，先把 A 侧（取指/译码/重命名/ROB/PRF）
-// 跑通，再按报告需要扩展多宽。
+// 四宽派发、ALU 与提交配置。IFU 和顶层连线要求取指、CDB 保持 4 宽。
 package cpu_pkg;
 
   // ---------------- 微架构参数（调参/报告扫描只改这里） ----------------
@@ -24,14 +23,15 @@ package cpu_pkg;
   localparam int CHECKPOINT_DEPTH = 16;
   localparam int CKPT_IDX_W     = $clog2(CHECKPOINT_DEPTH);
   localparam int ICACHE_SETS       = 128;
-  localparam int ICACHE_LINE_WORDS = 4;
+  localparam int ICACHE_LINE_WORDS = 16;
   localparam int ICACHE_OFF_W      = $clog2(ICACHE_LINE_WORDS);
   localparam int ICACHE_IDX_W      = $clog2(ICACHE_SETS);
   localparam int ICACHE_DEPTH      = ICACHE_SETS * ICACHE_LINE_WORDS;
   localparam int ICACHE_ADDR_W     = $clog2(ICACHE_DEPTH);
   localparam int ICACHE_TAG_W      = 32 - ICACHE_IDX_W - ICACHE_OFF_W - 2;
-  localparam int DCACHE_SETS       = 1024;
-  localparam int DCACHE_LINE_WORDS = 4;
+  // 32 KiB data cache with 128-byte lines for streaming workloads.
+  localparam int DCACHE_SETS       = 256;
+  localparam int DCACHE_LINE_WORDS = 32;
   localparam int DCACHE_OFF_W      = $clog2(DCACHE_LINE_WORDS);
   localparam int DCACHE_IDX_W      = $clog2(DCACHE_SETS);
   localparam int DCACHE_DEPTH      = DCACHE_SETS * DCACHE_LINE_WORDS;
@@ -125,5 +125,15 @@ package cpu_pkg;
     logic [ROB_DEPTH-1:0] squash_mask;  // 1 = 比该分支年轻、需要清除
     logic [PRF_SIZE-1:0]  free_mask;    // 被清除项的目的物理寄存器
   } flush_t;
+
+  // Yosys accepts $bits on a typed constant. Use these widths for lane buses.
+  localparam dispatch_t EMPTY_DISPATCH = '0;
+  localparam int DISPATCH_BITS = $bits(EMPTY_DISPATCH);
+  localparam issue_t EMPTY_ISSUE = '0;
+  localparam int ISSUE_BITS = $bits(EMPTY_ISSUE);
+  localparam commit_t EMPTY_COMMIT = '0;
+  localparam int COMMIT_BITS = $bits(EMPTY_COMMIT);
+  localparam cdb_t EMPTY_CDB = '0;
+  localparam int CDB_BITS = $bits(EMPTY_CDB);
 
 endpackage

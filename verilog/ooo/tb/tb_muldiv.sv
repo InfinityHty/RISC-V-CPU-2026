@@ -77,6 +77,27 @@ module tb_muldiv;
     check_op(OP_DIV,    32'h8000_0000, -1, 32'h8000_0000);
     check_op(OP_REM,    32'h8000_0000, -1, 0);
 
+    // The high partial dividend is one below, equal to, and one above divisor.
+    check_op(OP_DIVU, 32'h0006_ffff, 7, 65535);
+    check_op(OP_REMU, 32'h0006_ffff, 7, 6);
+    check_op(OP_DIVU, 32'h0007_0000, 7, 65536);
+    check_op(OP_REMU, 32'h0008_0000, 7, 2);
+    check_op(OP_DIV, -32'sh0006_ffff, -7, 65535);
+    check_op(OP_REM, -32'sh0006_ffff, -7, -6);
+
+    // Exercise both quotient lengths and all four radix-four digits.
+    for (int k = 0; k < 80; k++) begin
+      logic [31:0] a, b;
+      a = $urandom;
+      b = $urandom;
+      if (k[0]) b = {20'b0, b[11:0]};
+      if (b == 0) b = 1;
+      check_op(OP_DIVU, a, b, a / b);
+      check_op(OP_REMU, a, b, a % b);
+      check_op(OP_DIV, a, b, $signed(a) / $signed(b));
+      check_op(OP_REM, a, b, $signed(a) % $signed(b));
+    end
+
     drive_issue(OP_DIVU, 32'hffff_ffff, 3, 10);
     repeat (4) @(negedge clk);
     flush.valid = 1;
