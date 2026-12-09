@@ -27,33 +27,27 @@ module cdb
 
   assign source = {alu_result, mul_result, lsu_result};
 
+  localparam int RANK_W = $clog2(SOURCES + 1);
+  wire [RANK_W-1:0] rank [SOURCES+1];
+  wire [CDB_WIDTH-1:0][SOURCES-1:0] selected;
+  assign rank[0] = '0;
+  for (genvar i = 0; i < SOURCES; i++) begin : g_rank
+    assign rank[i+1] = rank[i] + RANK_W'(source_valid[i]);
+    assign source_ready[i] = source_valid[i] && rank[i] < RANK_W'(CDB_WIDTH);
+    for (genvar slot = 0; slot < CDB_WIDTH; slot++) begin : g_select
+      assign selected[slot][i] = source_valid[i] && rank[i] == RANK_W'(slot);
+    end
+  end
+  assign lsu_ready = source_ready[0];
+  assign mul_ready = source_ready[1];
+  for (genvar i = 0; i < ALU_COUNT; i++) begin : g_ready
+    assign alu_ready[i] = source_ready[i+2];
+  end
   always_comb begin
-    source_ready = '0;
-    for (int i = 0; i < SOURCES; i++) begin
-      int rank;
-      rank = 0;
-      for (int j = 0; j < SOURCES; j++)
-        if (j < i && source_valid[j])
-          rank++;
-      source_ready[i] = source_valid[i] && rank < CDB_WIDTH;
-    end
-    lsu_ready = source_ready[0];
-    mul_ready = source_ready[1];
-    for (int i = 0; i < ALU_COUNT; i++)
-      alu_ready[i] = source_ready[i+2];
-
-    for (int slot = 0; slot < CDB_WIDTH; slot++) begin
-      int rank;
-      rank = 0;
-      out[slot] = '0;
-      for (int i = 0; i < SOURCES; i++) begin
-        if (source_valid[i]) begin
-          if (rank == slot)
-            out[slot] = source[i];
-          rank++;
-        end
-      end
-    end
+    out = '0;
+    for (int slot = 0; slot < CDB_WIDTH; slot++)
+      for (int i = 0; i < SOURCES; i++)
+        out[slot] |= source[i] & {CDB_BITS{selected[slot][i]}};
   end
 
   wire unused_ok = &{1'b0, clk, rst};

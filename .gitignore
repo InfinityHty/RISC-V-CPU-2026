@@ -1,5 +1,8 @@
 build/
 obj_dir/
+tests/
+results/
+docs/trade-off.md
 code
 *.o
 *.a

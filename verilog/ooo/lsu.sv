@@ -27,6 +27,40 @@ module lsu
   output logic [3:0] store_req_wstrb
 );
 
+  cpu_pkg::issue_t queued_pkt, execute_pkt;
+  logic execute_valid, execute_ready;
+  wire execute_killed = flush.valid && flush.squash_mask[execute_pkt.d.rob_idx];
+  assign issue_ready = !execute_valid || execute_ready || execute_killed;
+
+  // Store data may arrive after its address instruction enters this stage.
+  // Bypass the current broadcast into execution and retain it when blocked.
+  always_comb begin
+    execute_pkt = queued_pkt;
+    for (int c = 0; c < CDB_WIDTH; c++)
+      if (execute_valid && queued_pkt.d.is_store && !queued_pkt.d.rs2_ready
+          && cdb_valid[c] && cdb_tag[c] == queued_pkt.d.rs2_tag) begin
+        execute_pkt.d.rs2_ready = 1'b1;
+        execute_pkt.rs2_val = cdb_value[c];
+      end
+  end
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      execute_valid <= 1'b0;
+      queued_pkt <= '0;
+    end else begin
+      if (execute_valid) begin
+        queued_pkt.d.rs2_ready <= execute_pkt.d.rs2_ready;
+        queued_pkt.rs2_val <= execute_pkt.rs2_val;
+      end
+      if (execute_ready || execute_killed)
+        execute_valid <= 1'b0;
+      if (issue_valid && issue_ready) begin
+        execute_valid <= !(flush.valid && flush.squash_mask[issue_pkt.d.rob_idx]);
+        queued_pkt <= issue_pkt;
+      end
+    end
+  end
+
   wire [COMMIT_WIDTH-1:0] commit_valid;
   wire [COMMIT_WIDTH-1:0] commit_is_store;
   wire [COMMIT_WIDTH-1:0][ROB_IDX_W-1:0] commit_rob_idx;
@@ -81,26 +115,26 @@ module lsu
   logic [LOAD_PTR_W-1:0] load_head, load_req_ptr, load_tail;
   logic [LOAD_CNT_W-1:0] load_count;
 
-  wire [31:0] issue_ea = issue_pkt.rs1_val + issue_pkt.d.imm;
+  wire [31:0] issue_ea = execute_pkt.rs1_val + execute_pkt.d.imm;
   logic [31:0] issue_store_data;
   logic [3:0] issue_store_strb;
   always_comb begin
-    issue_store_data = issue_pkt.rs2_val;
+    issue_store_data = execute_pkt.rs2_val;
     issue_store_strb = 4'b1111;
-    case (issue_pkt.d.op)
+    case (execute_pkt.d.op)
       cpu_pkg::OP_SB: begin
-        issue_store_data = issue_pkt.rs2_val << {issue_ea[1:0], 3'b000};
+        issue_store_data = execute_pkt.rs2_val << {issue_ea[1:0], 3'b000};
         issue_store_strb = 4'b0001 << issue_ea[1:0];
       end
       cpu_pkg::OP_SH: begin
-        issue_store_data = issue_pkt.rs2_val << {issue_ea[1], 4'b0000};
+        issue_store_data = execute_pkt.rs2_val << {issue_ea[1], 4'b0000};
         issue_store_strb = issue_ea[1] ? 4'b1100 : 4'b0011;
       end
       default: begin end
     endcase
   end
 
-  wire issue_squashed = flush.valid && flush.squash_mask[issue_pkt.d.rob_idx];
+  wire issue_squashed = flush.valid && flush.squash_mask[execute_pkt.d.rob_idx];
   wire store_result_blocked = mem_resp_valid || (result_pkt.valid && !result_ready);
   logic [3:0] load_byte_mask, forwarded_mask;
   logic [31:0] forwarded_word, forwarded_value;
@@ -111,7 +145,7 @@ module lsu
                           sq_addr[i][31:2] == issue_ea[31:2];
   end
   always_comb begin
-    case (issue_pkt.d.op)
+    case (execute_pkt.d.op)
       cpu_pkg::OP_LB, cpu_pkg::OP_LBU:
         load_byte_mask = 4'b0001 << issue_ea[1:0];
       cpu_pkg::OP_LH, cpu_pkg::OP_LHU:
@@ -137,7 +171,7 @@ module lsu
       end
     end
     forwarded_value = forwarded_word >> {issue_ea[1:0], 3'b000};
-    case (issue_pkt.d.op)
+    case (execute_pkt.d.op)
       cpu_pkg::OP_LB: forwarded_value = {{24{forwarded_value[7]}}, forwarded_value[7:0]};
       cpu_pkg::OP_LBU: forwarded_value = {24'd0, forwarded_value[7:0]};
       cpu_pkg::OP_LH: forwarded_value = {{16{forwarded_value[15]}}, forwarded_value[15:0]};
@@ -147,14 +181,14 @@ module lsu
   end
   wire can_forward = same_word_store && ((forwarded_mask & load_byte_mask) == load_byte_mask);
   wire load_dependency_ok = !same_word_store || can_forward;
-  assign issue_ready = !flush.valid && (issue_pkt.d.is_store
+  assign execute_ready = !flush.valid && (execute_pkt.d.is_store
                      ? (sq_count < STORE_DEPTH && !store_result_blocked)
                      : (load_dependency_ok && (!result_pkt.valid || result_ready)
                         && (can_forward ? !mem_resp_valid : load_count < LOAD_DEPTH)));
-  wire issue_fire = issue_valid && issue_ready && !issue_squashed;
-  wire store_fire = issue_fire && issue_pkt.d.is_store;
-  wire forward_fire = issue_fire && !issue_pkt.d.is_store && can_forward;
-  wire load_fire = issue_fire && !issue_pkt.d.is_store && !can_forward;
+  wire issue_fire = execute_valid && execute_ready && !issue_squashed;
+  wire store_fire = issue_fire && execute_pkt.d.is_store;
+  wire forward_fire = issue_fire && !execute_pkt.d.is_store && can_forward;
+  wire load_fire = issue_fire && !execute_pkt.d.is_store && !can_forward;
 
   assign store_req_valid = sq_count != 0 && sq_committed[sq_head] && sq_data_ready[sq_head] && !sq_killed[sq_head];
   assign store_req_addr = sq_addr[sq_head];
@@ -225,21 +259,21 @@ module lsu
 
       if (store_fire) begin
         sq_valid[sq_tail] <= 1'b1;
-        sq_data_ready[sq_tail] <= issue_pkt.d.rs2_ready;
-        sq_data_tag[sq_tail] <= issue_pkt.d.rs2_tag;
+        sq_data_ready[sq_tail] <= execute_pkt.d.rs2_ready;
+        sq_data_tag[sq_tail] <= execute_pkt.d.rs2_tag;
         sq_addr[sq_tail] <= {issue_ea[31:2], 2'b00};
         sq_wdata[sq_tail] <= issue_store_data;
         sq_wstrb[sq_tail] <= issue_store_strb;
-        sq_rob[sq_tail] <= issue_pkt.d.rob_idx;
+        sq_rob[sq_tail] <= execute_pkt.d.rob_idx;
         sq_committed[sq_tail] <= 1'b0;
         sq_killed[sq_tail] <= 1'b0;
         sq_tail <= sq_tail + 1'b1;
         result_pkt <= '0;
         result_pkt.valid <= 1'b1;
         result_pkt.tag <= X0_TAG;
-        result_pkt.rob_idx <= issue_pkt.d.rob_idx;
-        result_pkt.pc <= issue_pkt.d.pc;
-        result_pkt.correct_pc <= issue_pkt.d.pc + 32'd4;
+        result_pkt.rob_idx <= execute_pkt.d.rob_idx;
+        result_pkt.pc <= execute_pkt.d.pc;
+        result_pkt.correct_pc <= execute_pkt.d.pc + 32'd4;
       end
       if (sq_pop) begin
         sq_valid[sq_head] <= 1'b0;
@@ -256,11 +290,11 @@ module lsu
       end
 
       if (load_fire) begin
-        load_op[load_tail] <= issue_pkt.d.op;
+        load_op[load_tail] <= execute_pkt.d.op;
         load_offset[load_tail] <= issue_ea[1:0];
-        load_tag[load_tail] <= issue_pkt.d.rd_tag;
-        load_rob[load_tail] <= issue_pkt.d.rob_idx;
-        load_pc[load_tail] <= issue_pkt.d.pc;
+        load_tag[load_tail] <= execute_pkt.d.rd_tag;
+        load_rob[load_tail] <= execute_pkt.d.rob_idx;
+        load_pc[load_tail] <= execute_pkt.d.pc;
         load_addr[load_tail] <= issue_ea;
         load_requested[load_tail] <= 1'b0;
         load_killed[load_tail] <= 1'b0;
@@ -290,11 +324,11 @@ module lsu
       if (forward_fire) begin
         result_pkt <= '0;
         result_pkt.valid <= 1'b1;
-        result_pkt.tag <= issue_pkt.d.rd_tag;
+        result_pkt.tag <= execute_pkt.d.rd_tag;
         result_pkt.value <= forwarded_value;
-        result_pkt.rob_idx <= issue_pkt.d.rob_idx;
-        result_pkt.pc <= issue_pkt.d.pc;
-        result_pkt.correct_pc <= issue_pkt.d.pc + 32'd4;
+        result_pkt.rob_idx <= execute_pkt.d.rob_idx;
+        result_pkt.pc <= execute_pkt.d.pc;
+        result_pkt.correct_pc <= execute_pkt.d.pc + 32'd4;
       end
 
       if (flush.valid) begin

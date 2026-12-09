@@ -87,13 +87,6 @@ module rs
   endfunction
 
   logic [DISPATCH_WIDTH-1:0][RS_DEPTH-1:0] alloc_slot;
-  logic [DISPATCH_WIDTH-1:0][RS_IDX_W-1:0] alloc_idx;
-  always_comb begin
-    alloc_idx = '0;
-    for (int lane = 0; lane < DISPATCH_WIDTH; lane++)
-      for (int i = 0; i < RS_DEPTH; i++)
-        alloc_idx[lane] |= RS_IDX_W'(i) & {RS_IDX_W{alloc_slot[lane][i]}};
-  end
   always_comb begin
     logic [RS_DEPTH-1:0] free_slots;
     free_slots = ~valid;
@@ -154,19 +147,70 @@ module rs
     assign mem_age[i] = mem_age[2*i] < mem_age[2*i+1] ? mem_age[2*i] : mem_age[2*i+1];
   end
 
+  // Thermometer counts encode whether a prefix contains at least 1, 2, ...
+  // ALU_COUNT normal instructions. Counts saturate because later ranks cannot
+  // issue this cycle. A parallel prefix avoids chaining four priority pickers.
+  function automatic logic [ALU_COUNT-1:0] merge_count(
+    input logic [ALU_COUNT-1:0] a, b
+  );
+    for (int k = 0; k < ALU_COUNT; k++) begin
+      merge_count[k] = a[k] || b[k];
+      for (int left = 1; left <= k; left++)
+        merge_count[k] |= a[left-1] && b[k-left];
+    end
+  endfunction
+
+  wire [ALU_COUNT-1:0] normal_prefix [RS_IDX_W+1][RS_DEPTH];
+  wire [ALU_COUNT-1:0] after_prefix [RS_IDX_W+1][RS_DEPTH];
+  for (genvar i = 0; i < RS_DEPTH; i++) begin : g_rank_leaf
+    assign normal_prefix[0][i] = {{(ALU_COUNT-1){1'b0}}, alu_available[i]};
+    assign after_prefix[0][i] = {{(ALU_COUNT-1){1'b0}}, alu_available[i] && rr_mask[i]};
+  end
+  for (genvar level = 0; level < RS_IDX_W; level++) begin : g_rank_level
+    for (genvar i = 0; i < RS_DEPTH; i++) begin : g_entry
+      if (i >= (1 << level)) begin : g_merge
+        assign normal_prefix[level+1][i] = merge_count(normal_prefix[level][i],
+                                                       normal_prefix[level][i-(1 << level)]);
+        assign after_prefix[level+1][i] = merge_count(after_prefix[level][i],
+                                                      after_prefix[level][i-(1 << level)]);
+      end else begin : g_copy
+        assign normal_prefix[level+1][i] = normal_prefix[level][i];
+        assign after_prefix[level+1][i] = after_prefix[level][i];
+      end
+    end
+  end
+
   always_comb begin
     logic [RS_DEPTH-1:0] candidates, after_rr;
-    candidates = alu_available;
-    alu_selected = '0;
-    for (int lane = 0; lane < ALU_COUNT; lane++) begin
-      logic [RS_DEPTH-1:0] lane_candidates;
-      // Lane zero also implements the low word of a multiply.
-      lane_candidates = lane == 0 ? candidates | alu_mul_available : candidates;
-      after_rr = lane_candidates & rr_mask;
-      alu_slot[lane] = first_slot((|after_rr) ? after_rr : lane_candidates);
-      candidates = candidates & ~alu_slot[lane];
-      for (int i = 0; i < RS_DEPTH; i++)
-        alu_selected[i][lane] = alu_slot[lane][i];
+    candidates = alu_available | alu_mul_available;
+    after_rr = candidates & rr_mask;
+    alu_slot[0] = first_slot((|after_rr) ? after_rr : candidates);
+  end
+  wire lane_zero_normal = |(alu_slot[0] & alu_available);
+  for (genvar i = 0; i < RS_DEPTH; i++) begin : g_alu_rank
+    wire [ALU_COUNT-1:0] normal_before, after_before, preceding;
+    if (i == 0) begin : g_first
+      assign normal_before = '0;
+      assign after_before = '0;
+    end else begin : g_previous
+      assign normal_before = normal_prefix[RS_IDX_W][i-1];
+      assign after_before = after_prefix[RS_IDX_W][i-1];
+    end
+    assign preceding = rr_mask[i] ? after_before
+                       : merge_count(after_prefix[RS_IDX_W][RS_DEPTH-1], normal_before);
+    for (genvar lane = 1; lane < ALU_COUNT; lane++) begin : g_lane
+      wire with_lane_zero = preceding[lane-1] && !preceding[lane];
+      wire without_lane_zero;
+      if (lane == 1) begin : g_next
+        assign without_lane_zero = !preceding[0];
+      end else begin : g_later
+        assign without_lane_zero = preceding[lane-2] && !preceding[lane-1];
+      end
+      assign alu_slot[lane][i] = alu_available[i]
+                                && (lane_zero_normal ? with_lane_zero : without_lane_zero);
+    end
+    for (genvar lane = 0; lane < ALU_COUNT; lane++) begin : g_selected
+      assign alu_selected[i][lane] = alu_slot[lane][i];
     end
   end
 
@@ -233,14 +277,19 @@ module rs
   end
 
   always_ff @(posedge clk) begin
-    if (rst) begin
-      valid <= '0;
-      src1_ready <= '0;
-      src2_ready <= '0;
+    if (rst)
       alu_rr <= '0;
-    end else begin
-      if (alu_any_fire) alu_rr <= alu_rr + 1'b1;
-      for (int i = 0; i < RS_DEPTH; i++) begin
+    else if (alu_any_fire)
+      alu_rr <= alu_rr + 1'b1;
+  end
+
+  for (genvar i = 0; i < RS_DEPTH; i++) begin : g_entry_state
+    always_ff @(posedge clk) begin
+      if (rst) begin
+        valid[i] <= 1'b0;
+        src1_ready[i] <= 1'b0;
+        src2_ready[i] <= 1'b0;
+      end else begin
         if (remove_vec[i]) begin
           valid[i] <= 1'b0;
         end else if (valid[i]) begin
@@ -253,20 +302,20 @@ module rs
             end
           end
         end
-      end
-
-      for (int lane = 0; lane < DISPATCH_WIDTH; lane++) begin
-        if (disp_valid[lane]) begin
-          valid[alloc_idx[lane]] <= 1'b1;
-          entries[alloc_idx[lane]] <= disp_pkt[lane];
-          rs1_tags[alloc_idx[lane]] <= disp_pkt_rs1_tag[lane];
-          rs2_tags[alloc_idx[lane]] <= disp_pkt_rs2_tag[lane];
-          rob_indices[alloc_idx[lane]] <= disp_pkt_rob_idx[lane];
-          ops[alloc_idx[lane]] <= disp_pkt_op[lane];
-          src1_ready[alloc_idx[lane]] <= disp_pkt_rs1_ready[lane]
-                                      || cdb_has_tag(disp_pkt_rs1_tag[lane]);
-          src2_ready[alloc_idx[lane]] <= disp_pkt_rs2_ready[lane]
-                                      || cdb_has_tag(disp_pkt_rs2_tag[lane]);
+        // The allocation mask already selects a unique lane for this entry.
+        for (int lane = 0; lane < DISPATCH_WIDTH; lane++) begin
+          if (disp_valid[lane] && alloc_slot[lane][i]) begin
+            valid[i] <= 1'b1;
+            entries[i] <= disp_pkt[lane];
+            rs1_tags[i] <= disp_pkt_rs1_tag[lane];
+            rs2_tags[i] <= disp_pkt_rs2_tag[lane];
+            rob_indices[i] <= disp_pkt_rob_idx[lane];
+            ops[i] <= disp_pkt_op[lane];
+            src1_ready[i] <= disp_pkt_rs1_ready[lane]
+                          || cdb_has_tag(disp_pkt_rs1_tag[lane]);
+            src2_ready[i] <= disp_pkt_rs2_ready[lane]
+                          || cdb_has_tag(disp_pkt_rs2_tag[lane]);
+          end
         end
       end
     end

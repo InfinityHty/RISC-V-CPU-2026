@@ -21,16 +21,17 @@ DISPATCH_WIDTH = 4;
 COMMIT_WIDTH = 4;
 CDB_WIDTH = 4;
 ALU_COUNT = 4;
+DIV_BITS_PER_CYCLE = 4;
 ROB_DEPTH = 64;
-RS_DEPTH = 32;
-PRF_SIZE = 64;         // tag 0 固定给 x0
-CHECKPOINT_DEPTH = 16;
+RS_DEPTH = 20;
+PRF_SIZE = 48;         // tag 0 固定给 x0
+CHECKPOINT_DEPTH = 4;
 PRF_READ_PORTS = 12;   // 4 ALU x2 + MUL x2 + LSU x2
-ICACHE_SETS = 128;     // 每行 16 word => 8 KiB
+ICACHE_SETS = 64;      // 每行 16 word => 4 KiB
 ICACHE_LINE_WORDS = 16;
-DCACHE_SETS = 256;     // 每行 32 word => 32 KiB
+DCACHE_SETS = 128;     // 每行 32 word => 16 KiB
 DCACHE_LINE_WORDS = 32;
-BPRED_ENTRIES = 64;    // BTB/BHT 项数
+BPRED_ENTRIES = 32;    // BTB/BHT 项数
 ```
 
 ## 分工
@@ -161,7 +162,7 @@ prf_raddr[PRF_READ_PORTS], prf_rdata[PRF_READ_PORTS]
 
 - `rRAT[32]`：当前重命名映射；**不需要 cRAT**。
 - 每条控制流指令（`is_branch`）在 rename 时拍一张 `rRAT` 快照，
-  存到 16 项 checkpoint pool，用 `rob_idx` 标识。
+  存到 4 项 checkpoint pool，用 `rob_idx` 标识。
 - 快照在**该分支自己的 rd 映射更新之后**拍摄，因此 JAL/JALR 的 link rd 在 flush 后仍然保留。
 - 分支预测正确：ROB 发 `ckpt_release_valid`，rename 释放对应快照。
 - 分支误预测：ROB 发 `flush`；rename：
@@ -174,10 +175,10 @@ prf_raddr[PRF_READ_PORTS], prf_rdata[PRF_READ_PORTS]
 
 ### PRF 读口
 
-PRF 有 12 个组合读口：4 个 ALU lane ×2 + MUL ×2 + LSU ×2。
+PRF 有 12 个组合读口：4 个 ALU lane ×2 + MUL ×2 + LSU ×2。读地址译码后通过平衡 OR 树选择数据，保留 CDB 同拍旁路。
 RS 对 ALU 循环选取就绪项。ALU lane 0 也能执行 MUL。独立乘除单元优先选就绪的 DIV/DIVU，再按 ROB 年龄选取，同一 MUL 只能送往一个单元。访存先选最老项，再检查操作数。store 只需地址操作数就绪即可发射，`issue_pkt.d.rs2_ready` 表示数据是否能在发射时捕获。
 
-乘除单元使用 radix-4 长除法，默认每拍生成 16 位商；若高位商全零，可在一拍完成。单项结果缓存按输入值及有符号模式匹配，可复用同一次除法的商和余数。
+乘除单元使用 radix-4 长除法，通用通路当前每拍生成 4 位商，按商所需位数跳过高位步骤；4 位以内的商可在一个执行拍完成。除数和商都在 16 位以内时，另用 16 位部分余数的窄通路，每拍生成 8 位商，最多两个执行拍完成。上述执行拍数不含入口操作数暂存级。单项结果缓存按输入值及有符号模式匹配，可复用同一次除法的商和余数。
 
 ## ⑥ 访存内部链路
 
@@ -192,7 +193,7 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 - LSU 负责有效地址计算、AXI 字地址对齐、store 数据移位/wstrb 和 load 提取/扩展；D-Cache 接收对齐字访问。
 - AXI 主控用 16 项来源 FIFO 跟踪在途读请求，I/D 读轮流仲裁，AR 寄存器在反压时保持选中的地址和来源，握手当拍可接收下一笔读；写地址、写数据和写响应各自独立推进。
 - LSU 的 16 项 SQ 对每个请求字节选择同地址最新的 store；全部请求字节可用时直接转发。若同字地址有待提交 store，且请求的字节不能全部转发，load 等待。其他字地址可进入 8 项 load 队列。
-- D-Cache 为 256 set × 32 word（32 KiB）直接映射、写穿、no-write-allocate；
+- D-Cache 为 128 set × 32 word（16 KiB）直接映射、写穿、no-write-allocate；
   16 项写队列允许多个在途写请求，store 命中同时更新数据阵列；MMIO 不缓存。读缺失按关键字优先请求并在关键字返回时响应 load，同时继续填充整行。
 - I-Cache 可连续发送一行的 16 个读请求，对 IFU 支持每拍 accept 一个命中请求；
   IFU 内部用 4 项请求 FIFO 保存 PC/预测信息，响应按请求顺序返回。
@@ -202,7 +203,7 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 
 ### bpred
 
-- BTB + 2-bit BHT，`BPRED_ENTRIES=64`。
+- BTB + 2-bit BHT，`BPRED_ENTRIES=32`。
 - BTB 的 index+tag 覆盖完整 PC，因此非分支指令不会误命中某条分支的 BTB 项。
 - BHT 初值 `2'b01`；MSB=1 时预测 taken。
 - 查询：IFU 用当前 `fetch_pc` 组合查询 `pred_taken/pred_target`；
@@ -212,9 +213,9 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 
 ### I-Cache
 
-- `ICACHE_SETS` 和 `ICACHE_LINE_WORDS` 都必须是 2 的幂（当前 128 × 16），
+- `ICACHE_SETS` 和 `ICACHE_LINE_WORDS` 都必须是 2 的幂（当前 64 × 16），
   SRAM 以 index 取整行，word_offset 选择行内指令；`BPRED_ENTRIES` 也建议取 2 的幂。
-- 直接映射，128 set × 16 word = 8 KiB；数据阵列用 `sram_fakeram`，
+- 直接映射，64 set × 16 word = 4 KiB；数据阵列用 `sram_fakeram`，
   tag/valid 用触发器。
 - 命中：accept 后下一拍返回；命中响应那一拍可以继续 accept 下一个请求。
 - 缺失：顺序发起整行 16 个 word 的 AXI 读，完成后返回整行。IFU 每次最多取 4 条，
@@ -239,9 +240,23 @@ req_valid/req_ready/req_addr[/req_wdata/req_wstrb/req_write] + resp_valid/resp_d
 默认 filelist 选择 `ooo/student_top_ooo.sv` 中的顶层 `student_top`。在仓库根目录运行：
 
 ```sh
-make test MAX_CYCLES=1000000 LATENCY=10
-make perf MAX_CYCLES=1000000 LATENCY=10
+make test MAX_CYCLES=5000000 LATENCY=10
+make perf MAX_CYCLES=5000000 LATENCY=10
 make synth MODE=opt
 ```
 
 在无 FUSE 的系统使用课程 AppImage 时，可先设置 `export APPIMAGE_EXTRACT_AND_RUN=1`。本轮首次集成的 `correctness_pi` 运行 968,502 周期，六项性能测试的 IPC 几何平均约为 1.322。面积和最高频率须使用相同 RTL 的 opt 报告核对。模块级回归的构建方式见 [定向测试说明](../verilog/ooo/tb/README.md)。
+
+上一轮优化配置使用 24 项 RS、8 项 checkpoint 和 16 KiB D-Cache。通用除法每拍处理 8 位商，除数和商都在 16 位以内时使用窄位宽快速通路。在 `LATENCY=10`、`MAX_CYCLES=1000000` 下，19 项正确性程序和 6 项性能程序全部通过，IPC 几何平均为 **1.2935**，`correctness_pi` 用时 **967,722 周期**。相同的默认 opt 综合约束下，总面积为 **41,443.928 µm²**，估算最高频率为 **147.57 MHz**。面积和频率仍未满足 100 分档的 36,000 µm²、300 MHz 要求。
+
+乘除单元入口增加一项可反压的操作数暂存级，暂存时计算除法操作数的绝对值。暂存指令按 ROB squash mask 取消，执行端空闲时移入运算路径，可同拍接收下一条指令。ALU 的左右移位通过位反转共用右移网络。
+
+窄位宽除法通路每拍计算 8 位商，16 位商分两拍完成；中间商和余数复用通用除法寄存器。商不超过 `DIV_BITS_PER_CYCLE` 位的除法仍可在一个执行拍完成。两拍运算之间按原指令的 ROB squash mask 取消；结果寄存器继续支持反压。各 radix-four 级并行判断可减去的除数倍数，并用互斥选择信号组合余数，缩短级联选择路径。外部握手与结果格式不变，运算延迟允许变化。
+
+各 ALU 的分支指令和 ALU0 的低位乘法使用一项操作数暂存级，普通算术/逻辑运算仍为单拍。待执行的暂存指令优先使用结果寄存器，普通运算在该项腾空后接收；暂存级可背靠背接收，并按 ROB squash mask 取消。分支比较、目标地址计算和预测校验均使用暂存的操作数及预测信息。LSU 入口同样增加一项可反压、可取消的指令暂存级，将 RS 选择/读寄存器与地址计算/转发比较分开。store 的第二操作数若在暂存期间才由 CDB 广播，暂存级会旁路并保存数据，确保进入 store 队列时不漏掉唤醒。
+
+RS 的 ALU0 仍按轮转顺序选择普通指令或低位乘法；其余 ALU 根据普通指令的轮转排位并行选择。排位由饱和的温度码前缀计数计算，保持原先的指令选择次序，避免四个优先选择器串联。
+
+当前频率优化配置在 `LATENCY=10`、`MAX_CYCLES=5000000` 下通过全部 19 项正确性程序及 6 项性能程序，IPC 几何平均为 **1.1436**，`correctness_pi` 用时 **1,703,785 周期**。同一 RTL 使用默认约束（目标周期 2 ns、输入驱动 INVx1、输出负载 5 fF）执行 opt 综合，总面积为 **34,880.655 µm²**（含 **6,879.707 µm²** SRAM），估算最高频率为 **358.42 MHz**，最小时钟周期为 **2.7900 ns**。三项数值满足 36,000 µm²、1.0985、300 MHz 的门槛。2 ns 是综合目标，估算频率仍由实际最小时钟周期决定。
+
+本次优化前参考配置的面积为 34,442.118 µm²、估算频率 240.32 MHz、IPC 1.2463。当前配置用较长的分支、乘法和访存延迟换取较短的时钟周期，普通算术/逻辑指令仍保持单拍执行。除整机回归外，还通过乘除法、ALU、LSU 的反压与取消专项检查，3,584 个指令/边界值检查，以及新旧 RS 选择逻辑 6,000 拍随机对照。

@@ -13,24 +13,24 @@ package cpu_pkg;
   localparam int ALU_COUNT      = 4;
   localparam int WIDTH_CNT_W    = $clog2(FETCH_WIDTH + 1);
   localparam int PRF_READ_PORTS = 2 * (ISSUE_WIDTH + 2);
-  localparam int DIV_BITS_PER_CYCLE = 16;
+  localparam int DIV_BITS_PER_CYCLE = 4;
   localparam int ROB_DEPTH      = 64;   // ROB 容量
   localparam int ROB_IDX_W      = $clog2(ROB_DEPTH);
   localparam int ROB_CNT_W      = $clog2(ROB_DEPTH + 1);
-  localparam int RS_DEPTH       = 32;   // 保留站深度
-  localparam int PRF_SIZE       = 64;   // 物理寄存器数量（tag 0 保留给 x0）
+  localparam int RS_DEPTH       = 20;   // 保留站深度
+  localparam int PRF_SIZE       = 48;   // 物理寄存器数量（tag 0 保留给 x0）
   localparam int TAG_W          = $clog2(PRF_SIZE);
-  localparam int CHECKPOINT_DEPTH = 16;
+  localparam int CHECKPOINT_DEPTH = 4;
   localparam int CKPT_IDX_W     = $clog2(CHECKPOINT_DEPTH);
-  localparam int ICACHE_SETS       = 128;
+  localparam int ICACHE_SETS       = 64;
   localparam int ICACHE_LINE_WORDS = 16;
   localparam int ICACHE_OFF_W      = $clog2(ICACHE_LINE_WORDS);
   localparam int ICACHE_IDX_W      = $clog2(ICACHE_SETS);
   localparam int ICACHE_DEPTH      = ICACHE_SETS * ICACHE_LINE_WORDS;
   localparam int ICACHE_ADDR_W     = $clog2(ICACHE_DEPTH);
   localparam int ICACHE_TAG_W      = 32 - ICACHE_IDX_W - ICACHE_OFF_W - 2;
-  // 32 KiB data cache with 128-byte lines for streaming workloads.
-  localparam int DCACHE_SETS       = 256;
+  // 16 KiB data cache with 128-byte lines for streaming workloads.
+  localparam int DCACHE_SETS       = 128;
   localparam int DCACHE_LINE_WORDS = 32;
   localparam int DCACHE_OFF_W      = $clog2(DCACHE_LINE_WORDS);
   localparam int DCACHE_IDX_W      = $clog2(DCACHE_SETS);
@@ -39,7 +39,7 @@ package cpu_pkg;
   localparam int DCACHE_TAG_W      = 32 - DCACHE_IDX_W - DCACHE_OFF_W - 2;
 
   // 分支预测器：BTB + 2-bit BHT，BTB 用完整 PC 匹配，避免非分支误预测。
-  localparam int BPRED_ENTRIES = 64;
+  localparam int BPRED_ENTRIES = 32;
   localparam int BPRED_IDX_W   = $clog2(BPRED_ENTRIES);
   localparam int BPRED_TAG_W   = 32 - BPRED_IDX_W - 2;
 
