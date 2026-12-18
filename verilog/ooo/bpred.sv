@@ -7,17 +7,18 @@ module bpred
   input  logic [FETCH_WIDTH-1:0][31:0] pc,
   output logic [FETCH_WIDTH-1:0] pred_taken,
   output logic [FETCH_WIDTH-1:0][31:0] pred_target,
-  input  logic [CDB_WIDTH-1:0] update_valid,
+  input  logic [CDB_WIDTH-1:0] update_valid,  // 第i路结果能否用于更新
   input  logic [CDB_WIDTH-1:0][31:0] update_pc,
   input  logic [CDB_WIDTH-1:0] update_taken,
   input  logic [CDB_WIDTH-1:0][31:0] update_target
 );
 
-  logic btb_valid [BPRED_ENTRIES];
-  logic [BPRED_TAG_W-1:0] btb_tag [BPRED_ENTRIES];
-  logic [31:0] btb_target [BPRED_ENTRIES];
-  logic [1:0] bht [BPRED_ENTRIES];
+  logic btb_valid [BPRED_ENTRIES];  // 该项有无有效记录
+  logic [BPRED_TAG_W-1:0] btb_tag [BPRED_ENTRIES];  // 用指令地址的高25位检查是否是当前指令
+  logic [31:0] btb_target [BPRED_ENTRIES];  // 这条指令之前跳转到了哪里
+  logic [1:0] bht [BPRED_ENTRIES];  // 2-bit预测器
 
+  // 给出预测
   always_comb begin
     for (int p = 0; p < FETCH_WIDTH; p++) begin
       logic [BPRED_IDX_W-1:0] idx;
@@ -25,12 +26,13 @@ module bpred
       logic hit;
       idx = pc[p][BPRED_IDX_W+1:2];
       tag = pc[p][31:2+BPRED_IDX_W];
-      hit = btb_valid[idx] && btb_tag[idx] == tag && bht[idx][1];
+      hit = btb_valid[idx] && (btb_tag[idx] == tag) && bht[idx][1];
       pred_taken[p] = hit;
       pred_target[p] = hit ? btb_target[idx] : pc[p] + 32'd4;
     end
   end
 
+  // 修改记录
   always_ff @(posedge clk) begin
     if (rst) begin
       for (int i = 0; i < BPRED_ENTRIES; i++) begin

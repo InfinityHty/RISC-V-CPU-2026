@@ -1,0 +1,5 @@
+{
+    "verilog.linting.linter": "verilator",
+    "verilog.linting.verilator.arguments": "-Iscripts/ram -Wno-fatal verilog/ooo/cpu_pkg.sv",
+    "verilog.linting.verilator.runAtFileLocation": false
+}

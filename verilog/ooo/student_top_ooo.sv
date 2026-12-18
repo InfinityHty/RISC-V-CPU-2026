@@ -27,27 +27,28 @@ module student_top
   assign clk = clock;
   assign rst = reset;
 
-  logic [CDB_WIDTH-1:0][CDB_BITS-1:0] cdb_bus;
+ 
+  logic [CDB_WIDTH-1:0][CDB_BITS-1:0] cdb_bus;  // 公共数据总线
   logic [COMMIT_WIDTH-1:0][COMMIT_BITS-1:0] commit_bus;
-  cpu_pkg::flush_t flush_bus;
+  cpu_pkg::flush_t flush_bus;  // 误预测恢复
   logic [ROB_IDX_W-1:0] rob_head_idx;
 
-  logic [FETCH_WIDTH-1:0] if_instr_valid;
-  logic [WIDTH_CNT_W-1:0] if_instr_ready_count;
-  logic [FETCH_WIDTH-1:0][31:0] if_instr_pc, if_instr_data;
-  logic [FETCH_WIDTH-1:0] if_instr_pred_taken;
-  logic [FETCH_WIDTH-1:0][31:0] if_instr_pred_target;
-  logic if_req_valid, if_req_ready;
+  logic [FETCH_WIDTH-1:0] if_instr_valid;  // 对应路有无可用指令
+  logic [WIDTH_CNT_W-1:0] if_instr_ready_count;  // 这一拍取走几条指令
+  logic [FETCH_WIDTH-1:0][31:0] if_instr_pc, if_instr_data;  // 各路地址和指令本身
+  logic [FETCH_WIDTH-1:0] if_instr_pred_taken;  // 预测这条指令会不会跳转
+  logic [FETCH_WIDTH-1:0][31:0] if_instr_pred_target;  // 预测跳转地址
+  logic if_req_valid, if_req_ready;  // IFU向I-cache提出请求
   logic [31:0] if_req_addr;
-  logic if_resp_valid;
+  logic if_resp_valid;  // I-cache通知IFU数据到达情况
   logic [ICACHE_LINE_WORDS*32-1:0] if_resp_data;
-  logic ic_mem_req_valid, ic_mem_req_ready;
+  logic ic_mem_req_valid, ic_mem_req_ready;  // I-cahce里没有所需指令，向内存读数
   logic [31:0] ic_mem_req_addr;
   logic ic_mem_resp_valid;
   logic [31:0] ic_mem_resp_data;
 
   logic [FETCH_WIDTH-1:0][31:0] bp_query_pc;
-  logic [FETCH_WIDTH-1:0] bp_pred_taken;
+  logic [FETCH_WIDTH-1:0] bp_pred_taken;  // 预测是否跳转
   logic [FETCH_WIDTH-1:0][31:0] bp_pred_target;
   logic [CDB_WIDTH-1:0] rob_branch_update_valid;
   logic [CDB_WIDTH-1:0][31:0] bp_update_pc, bp_update_target;
@@ -129,7 +130,6 @@ module student_top
     .mem_resp_data(ic_mem_resp_data)
   );
 
-  // always_comb是组合逻辑
   always_comb begin
     for (int i = 0; i < FETCH_WIDTH; i++) begin
       bp_query_pc[i] = if_req_addr + i * 4;
@@ -265,7 +265,5 @@ module student_top
     .wstrb(wstrb), .wvalid(wvalid), .wready(wready), .bresp(bresp),
     .bvalid(bvalid), .bready(bready)
   );
-
-
 
 endmodule

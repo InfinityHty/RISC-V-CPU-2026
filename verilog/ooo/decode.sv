@@ -1,11 +1,3 @@
-// decode.sv — RV32IM 译码 [A]
-//
-// 纯组合译码：把 32 位指令译成 dispatch_t。
-// 只填 pc/op/imm/arch 寄存器号/控制标志/预测信息；物理寄存器字段和
-// rob_idx 由 rename 填写。
-//
-// 非法指令（包括 FENCE/SYSTEM/全零）统一当作 OP_NOP，不写回、不访存。
-
 import cpu_pkg::*;
 
 module decode
@@ -16,17 +8,17 @@ module decode
   // 取指输入（ifu → decode）
   input  logic        instr_valid,
   output logic        instr_ready,
-  input  logic [31:0] instr_pc,
-  input  logic [31:0] instr_data,
+  input  logic [31:0] instr_pc,  // 指令内存地址
+  input  logic [31:0] instr_data,  // 指令本身
 
   // 当前指令的分支预测（ifu/bpred → decode）
-  input  logic        pred_taken_i,
-  input  logic [31:0] pred_target_i,
+  input  logic        pred_taken_i,  // 是否跳转
+  input  logic [31:0] pred_target_i,  // 预测地址
 
   // 译码输出（decode → rename）
-  output logic        dec_valid,
-  input  logic        dec_ready,
-  output cpu_pkg::dispatch_t dec_pkt
+  output logic        dec_valid,  // 译码结果是否有效
+  input  logic        dec_ready,  // 能否被接收
+  output cpu_pkg::dispatch_t dec_pkt  // 将信息交给rename
 );
 
   // 字段切片
@@ -58,14 +50,14 @@ module decode
   always_comb begin
     d_imm        = 32'd0;
     d_op         = cpu_pkg::OP_NOP;
-    d_wb_en      = 1'b0;
-    d_use_rs1    = 1'b0;
+    d_wb_en      = 1'b0;  // 是否写回寄存器
+    d_use_rs1    = 1'b0;  // 是否读第一个寄存器
     d_use_rs2    = 1'b0;
     d_is_branch  = 1'b0;
-    d_is_store   = 1'b0;
+    d_is_store   = 1'b0;  // 是否向内存写数据
 
     case (opcode)
-      // ---------------- U type ----------------
+      // U type 
       7'b0110111: begin // LUI
         d_op    = cpu_pkg::OP_LUI;
         d_wb_en = 1'b1;
@@ -77,7 +69,7 @@ module decode
         d_imm   = imm_u;
       end
 
-      // ---------------- Jumps ----------------
+      // Jumps 
       7'b1101111: begin // JAL
         d_op        = cpu_pkg::OP_JAL;
         d_wb_en     = 1'b1;
@@ -92,7 +84,7 @@ module decode
         d_is_branch = 1'b1;
       end
 
-      // ---------------- Conditional branches ----------------
+      // Conditional branches
       7'b1100011: begin // BEQ/BNE/BLT/BGE/BLTU/BGEU
         d_use_rs1   = 1'b1;
         d_use_rs2   = 1'b1;
@@ -114,7 +106,7 @@ module decode
         endcase
       end
 
-      // ---------------- Loads ----------------
+      // Loads 
       7'b0000011: begin
         d_wb_en   = 1'b1;
         d_use_rs1 = 1'b1;
@@ -133,7 +125,7 @@ module decode
         end
       end
 
-      // ---------------- Stores ----------------
+      // Stores
       7'b0100011: begin
         d_use_rs1 = 1'b1;
         d_use_rs2 = 1'b1;
@@ -152,7 +144,7 @@ module decode
         endcase
       end
 
-      // ---------------- OP-IMM ----------------
+      // OP-IMM
       7'b0010011: begin
         d_wb_en   = 1'b1;
         d_use_rs1 = 1'b1;
@@ -177,7 +169,7 @@ module decode
         endcase
       end
 
-      // ---------------- OP (base + M extension) ----------------
+      // OP (base + M extension)
       7'b0110011: begin
         d_wb_en   = 1'b1;
         d_use_rs1 = 1'b1;
@@ -246,11 +238,10 @@ module decode
     dec_pkt.is_store  = d_is_store;
   end
 
-  // NOP 也进入 ROB，保证多路 bundle 的 valid 始终为连续前缀。
-  assign dec_valid    = instr_valid;
-  assign instr_ready  = dec_ready;
+  assign dec_valid    = instr_valid;  // IFU送来的指令有效，Decode输出的译码结果也有效
+  assign instr_ready  = dec_ready;  // 只要 Rename 能够接收译码结果，Decode 就能够接收新指令
 
-  // clk/rst 当前不需要，保留端口以便后续插入译码寄存器。
+  // clk/rst 当前不需要，保留端口以便后续插入译码寄存器
   wire unused_ok = &{1'b0, clk, rst};
 
 endmodule

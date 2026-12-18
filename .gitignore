@@ -2,7 +2,7 @@ build/
 obj_dir/
 tests/
 results/
-docs/trade-off.md
+docs/
 code
 *.o
 *.a
